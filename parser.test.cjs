@@ -9,6 +9,9 @@ const {
   isStatementUrl,
   createFilenameAllocator,
   isPdfBuffer,
+  extractPeriodYear,
+  selectOptimalPeriodLabels,
+  formatYearsSummary,
   classifyLoginInputs,
 } = require('./cncbi-estatement-downloader.user.js');
 
@@ -104,4 +107,27 @@ test('classifyLoginInputs identifies CNCBI login ID and masked text-s password i
     ]),
     { userIdx: 0, passIdx: 1 }
   );
+});
+
+test('selectOptimalPeriodLabels picks only explicit years newest-first and skips recent-months', () => {
+  assert.equal(extractPeriodYear('2026'), '2026');
+  assert.equal(extractPeriodYear('2025年'), '2025');
+  assert.equal(extractPeriodYear('最近三个月'), null);
+
+  assert.deepEqual(
+    selectOptimalPeriodLabels(['最近三个月', '最近六个月', '2024', '2026', '2025', '自定义']),
+    { mode: 'years', labels: ['2026', '2025', '2024'] }
+  );
+
+  assert.deepEqual(
+    selectOptimalPeriodLabels(['最近三个月', '最近六个月', '自定义']),
+    { mode: 'periods', labels: ['最近三个月', '最近六个月'] }
+  );
+});
+
+test('formatYearsSummary formats non-empty years concisely', () => {
+  assert.equal(formatYearsSummary([]), '无记录');
+  assert.equal(formatYearsSummary(['2026']), '2026');
+  assert.equal(formatYearsSummary(['2026年', '2025年']), '2026、2025');
+  assert.equal(formatYearsSummary(['2026', '2025', '2024']), '2026–2024，共 3 年');
 });
