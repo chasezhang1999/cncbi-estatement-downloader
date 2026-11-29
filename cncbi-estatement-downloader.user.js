@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         信银香港电子结单批量下载
 // @namespace    chase.cncbi-estatement-downloader
-// @version      0.4.0
-// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页一键下载全部账户最新、以往结单页按年份全量下载、登录后自动直达结单页、关联个人账单站自动标重只勾选未上传，并在登录页解除右键/粘贴限制及修正 Bitwarden 自动填充属性。
+// @version      0.5.0
+// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页下载全部账户最新、全部卡未上传一键补齐、以往结单页按年份全量下载、登录后直达结单页、关联个人账单站自动标重，以及登录页 Bitwarden 自动填充兼容。
 // @license      MIT
 // @match        https://ibanking.cncbinternational.com/ibanking/*
 // @run-at       document-start
@@ -232,6 +232,7 @@
   function buildUploadedIndex(statementsObj) {
     const exactKeys = new Set();
     const ymKeys = new Set();
+    const digitsSet = new Set();
     let count = 0;
     for (const st of Object.values(statementsObj || {})) {
       if (!st || st.x) continue;
@@ -239,11 +240,23 @@
       const dm = String(st.statementDate || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
       if (!digits || !dm) continue;
       const ym = dm[1];
+      digitsSet.add(digits);
       ymKeys.add(`${digits}|${ym}`);
       if (dm[2]) exactKeys.add(`${digits}|${ym}-${dm[2]}`);
       count++;
     }
-    return { exactKeys, ymKeys, count };
+    return { exactKeys, ymKeys, digitsSet, count };
+  }
+
+  function isCreditCardLabel(label, index = null) {
+    const text = cleanText(label);
+    if (!text) return false;
+    const digits = extractLast4Digits(text);
+    if (digits && index?.digitsSet?.has(digits)) return true;
+    if (/信用卡|Credit\s*Card|萬事達|万事达|Mastercard|Visa|銀聯|银联|UnionPay|雙幣|双币/i.test(text)) {
+      return true;
+    }
+    return /\d{12,19}/.test(text);
   }
 
   function isUploadedInIndex(index, accountLabel, dateStr) {
@@ -276,6 +289,7 @@
       extractLast4Digits,
       normalizeCardsSiteUrl,
       buildUploadedIndex,
+      isCreditCardLabel,
       isUploadedInIndex,
     };
     return;
@@ -891,6 +905,7 @@
       const dateStr = parseDateLabel(rawDate) || 'statement';
 
       let prefix = historyPrefix;
+      let pastEl = null;
       if (schema.mode === 'overview') {
         const catCell = cells[schema.categoryCol];
         const cloned = catCell ? catCell.cloneNode(true) : null;
@@ -900,7 +915,7 @@
         }
         // Track which account user opens into "以往结单" so history filenames keep the full card/account number.
         const pastCell = schema.pastCol >= 0 ? cells[schema.pastCol] : null;
-        const pastEl = findViewClickable(pastCell);
+        pastEl = findViewClickable(pastCell);
         if (pastEl && !pastEl.dataset.cncbiTrackBound) {
           pastEl.dataset.cncbiTrackBound = '1';
           const capturedPrefix = prefix;
@@ -916,6 +931,7 @@
         tr,
         anchorCell: firstCell,
         actionEl,
+        pastEl,
         prefix,
         dateStr,
         dedupeKey: `${prefix}|${dateStr}`,
@@ -1258,7 +1274,7 @@
   // ---------------------------------------------------------------------------
   // Toolbar & UI controller
   // ---------------------------------------------------------------------------
-  let activeTask = null; // 'selected' | 'allPeriods' | 'latest' | null
+  let activeTask = null; // 'selected' | 'allPeriods' | 'latest' | 'allCardsMissing' | null
   let abortController = null;
   let ui = null;
   let uploadedIndex = null;
@@ -1280,7 +1296,7 @@
     } else if (cardsSyncState === 'auth') {
       ui.btnCards.textContent = '账单站未登录';
       ui.btnCards.classList.add('is-warn');
-      ui.btnCards.title = `点击打开 ${siteUrl} 登录后再回来点同步（按住 Option/Alt 点击修改地址）`;
+      ui.btnCards.title = `点击重试同步；如仍未登录将打开 ${siteUrl}（按住 Option/Alt 点击修改地址）`;
     } else if (cardsSyncState === 'error') {
       ui.btnCards.textContent = '账单站重试';
       ui.btnCards.classList.add('is-warn');
@@ -1293,13 +1309,13 @@
     }
   }
 
-  async function syncCardsSite() {
+  async function syncCardsSite({ manual = false, openOnAuth = false } = {}) {
     const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
     if (!siteUrl) {
       uploadedIndex = null;
       cardsSyncState = 'idle';
       updateCardsButton();
-      return;
+      return { ok: false, reason: 'unconfigured' };
     }
     cardsSyncState = 'syncing';
     updateCardsButton();
@@ -1317,15 +1333,47 @@
         updateCardsButton();
       }
       syncUI();
-    } else if (res.authRequired) {
+      if (manual && ui && !activeTask) {
+        const { items } = readTableItems(findActiveStatementTable());
+        const matched = items.filter((it) => it.tr.dataset.cncbiDlUploaded === '1').length;
+        const hasTrackedDigit = items.some((it) => {
+          const d = extractLast4Digits(it.prefix);
+          return Boolean(d && res.index.digitsSet.has(d));
+        });
+        ui.statusText.className = 'cncbi-dl-status is-done';
+        if (matched > 0) {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：本页命中 ${matched} 份已入库`;
+        } else if (hasTrackedDigit) {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：本页暂无已入库结单`;
+        } else {
+          ui.statusText.textContent = `已同步（站内 ${res.index.count} 份）：当前列表账户不在账单站中`;
+        }
+      }
+      return res;
+    }
+    if (res.authRequired) {
       uploadedIndex = null;
       cardsSyncState = 'auth';
       updateCardsButton();
-    } else {
-      uploadedIndex = null;
-      cardsSyncState = 'error';
-      updateCardsButton();
+      if (openOnAuth) {
+        pageWin.open(`${siteUrl}/`, '_blank');
+      }
+      if (manual && ui && !activeTask) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = openOnAuth
+          ? '账单站未登录，已打开登录页，登录后回来再点一次'
+          : '账单站未登录，点按钮打开登录页';
+      }
+      return res;
     }
+    uploadedIndex = null;
+    cardsSyncState = 'error';
+    updateCardsButton();
+    if (manual && ui && !activeTask) {
+      ui.statusText.className = 'cncbi-dl-status is-error';
+      ui.statusText.textContent = `账单站同步失败：${res.reason || '未知错误'}`;
+    }
+    return res;
   }
 
   function promptConfigureCardsSite() {
@@ -1359,7 +1407,7 @@
       syncUI();
       return;
     }
-    syncCardsSite();
+    syncCardsSite({ manual: true });
   }
 
   if (typeof GM_registerMenuCommand === 'function') {
@@ -1374,6 +1422,12 @@
     const btnSelected = document.createElement('button');
     btnSelected.type = 'button';
     btnSelected.className = 'cncbi-dl-btn';
+
+    const btnAllCardsMissing = document.createElement('button');
+    btnAllCardsMissing.type = 'button';
+    btnAllCardsMissing.className = 'cncbi-dl-link';
+    btnAllCardsMissing.textContent = '全部卡未上传';
+    btnAllCardsMissing.title = '自动点进总览页每张信用卡的「以往结单」，按年份跳过已入库项，一次性下载所有未上传结单';
 
     const btnAllPeriods = document.createElement('button');
     btnAllPeriods.type = 'button';
@@ -1425,6 +1479,7 @@
 
     bar.append(
       btnSelected,
+      btnAllCardsMissing,
       btnAllPeriods,
       btnLatest,
       sep,
@@ -1439,6 +1494,7 @@
 
     const actionButtons = [
       { key: 'selected', el: btnSelected },
+      { key: 'allCardsMissing', el: btnAllCardsMissing },
       { key: 'allPeriods', el: btnAllPeriods },
       { key: 'latest', el: btnLatest },
     ];
@@ -1446,6 +1502,7 @@
     ui = {
       bar,
       btnSelected,
+      btnAllCardsMissing,
       btnAllPeriods,
       btnLatest,
       btnAll,
@@ -1464,10 +1521,10 @@
         return;
       }
       if (cardsSyncState === 'auth') {
-        pageWin.open(`${siteUrl}/`, '_blank');
+        syncCardsSite({ manual: true, openOnAuth: true });
         return;
       }
-      syncCardsSite();
+      syncCardsSite({ manual: true });
     });
 
     btnAll.addEventListener('click', () => {
@@ -1495,6 +1552,7 @@
     });
 
     btnSelected.addEventListener('click', handleDownloadSelected);
+    btnAllCardsMissing.addEventListener('click', handleDownloadAllCardsMissing);
     btnAllPeriods.addEventListener('click', handleDownloadAllPeriods);
     btnLatest.addEventListener('click', handleDownloadLatest);
 
@@ -1574,6 +1632,7 @@
     const selectedCount = items.filter((it) => it.checkbox?.checked).length;
     const failedCount = items.filter((it) => it.tr.dataset.cncbiDlFailed === '1').length;
     const hasPeriodPicker = mode === 'history' && Boolean(findPeriodDropdownTrigger());
+    const hasCardPastLinks = mode === 'overview' && items.some((it) => it.pastEl && isCreditCardLabel(it.prefix, uploadedIndex));
 
     if (mode === 'overview') {
       ui.btnSelected.textContent = activeTask === 'selected' ? '停止' : `下载全部账户最新 (${selectedCount})`;
@@ -1587,6 +1646,8 @@
       ui.btnLatest.textContent = activeTask === 'latest' ? '停止' : latestLabel;
       ui.btnLatest.style.display = '';
     }
+    ui.btnAllCardsMissing.textContent = activeTask === 'allCardsMissing' ? '停止' : '全部卡未上传';
+    ui.btnAllCardsMissing.style.display = (activeTask === 'allCardsMissing' || hasCardPastLinks) ? '' : 'none';
 
     for (const { key, el } of ui.actionButtons) {
       const isCurrent = activeTask === key;
@@ -1926,6 +1987,237 @@
       } else {
         ui.statusText.className = 'cncbi-dl-status is-done';
         ui.statusText.textContent = `全部完成 ${doneCount} 份（${scopeSummary}${skipTag}）`;
+      }
+    });
+  }
+
+  function findBackToOverviewButton() {
+    const candidates = [...document.querySelectorAll('a, button, div, span')].filter((el) => {
+      if (el.offsetParent === null || el.children.length > 2) return false;
+      if (el.closest(`#${BAR_ID}, #${FLOAT_ID}, table, aside, nav`)) return false;
+      const text = cleanText(el.textContent);
+      return /^[<＜‹←]?\s*(返回|Back)$/i.test(text);
+    });
+    let best = null;
+    let bestScore = -1;
+    for (const el of candidates) {
+      let depth = 0;
+      for (let p = el.parentElement; p; p = p.parentElement) depth++;
+      const score = (el.children.length === 0 ? 1000 : 0) + depth;
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  function handleDownloadAllCardsMissing() {
+    runTask('allCardsMissing', async (signal) => {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = '请先点「关联账单站」配置地址，再下载全部卡未上传';
+        return;
+      }
+
+      ui.statusText.textContent = '同步账单站状态…';
+      const syncRes = await syncCardsSite();
+      if (!syncRes?.ok || !uploadedIndex) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = syncRes?.authRequired
+          ? '账单站未登录，请先点「账单站未登录」完成登录'
+          : `无法读取账单站（${syncRes?.reason || '连接失败'}）`;
+        return;
+      }
+
+      const startTable = findActiveStatementTable();
+      const { mode, items: overviewItems } = readTableItems(startTable);
+      if (mode !== 'overview') {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = '请在「查阅电子结单」总览页点击此按钮';
+        return;
+      }
+
+      const targetPrefixes = overviewItems
+        .filter((it) => it.pastEl && isCreditCardLabel(it.prefix, uploadedIndex))
+        .map((it) => it.prefix);
+
+      if (targetPrefixes.length === 0) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = '总览页未找到可展开以往结单的信用卡';
+        return;
+      }
+
+      const alloc = createFilenameAllocator();
+      const seenKeys = new Set();
+      let doneCount = 0;
+      let skipUploaded = 0;
+      let failCount = 0;
+      let consecutiveErrors = 0;
+      let stoppedEarlyReason = '';
+
+      try {
+        for (let ci = 0; ci < targetPrefixes.length; ci++) {
+          if (signal.aborted || stoppedEarlyReason) break;
+          const cardPrefix = targetPrefixes[ci];
+          const digits = extractLast4Digits(cardPrefix);
+          const shortCard = digits ? `*${digits}` : cardPrefix.slice(0, 14);
+
+          const curOverview = findActiveStatementTable();
+          const row = readTableItems(curOverview).items.find((it) => it.prefix === cardPrefix && it.pastEl);
+          if (!row) continue;
+
+          runtime.lastClickedAccountLabel = cardPrefix;
+          savePersistedAccountLabel(cardPrefix);
+          ui.statusText.textContent = `卡 ${ci + 1}/${targetPrefixes.length} (${shortCard}) · 进入以往结单…`;
+          const prevSeq = runtime.listSeq;
+          row.pastEl.click();
+
+          await waitForListXhr(prevSeq, LIST_LOAD_TIMEOUT_MS, signal);
+          const entered = await waitForCondition(
+            () => findActiveStatementTable()?.schema?.mode === 'history',
+            LIST_LOAD_TIMEOUT_MS,
+            signal
+          );
+          if (!entered) {
+            stoppedEarlyReason = `未能进入 ${shortCard} 的以往结单页`;
+            break;
+          }
+          await sleep(300, signal);
+
+          const trigger = findPeriodDropdownTrigger();
+          let orderedLabels = [''];
+          let planMode = 'years';
+          if (trigger) {
+            const rawLabels = await readAllPeriodLabels(trigger, signal);
+            if (rawLabels.length > 0) {
+              const plan = selectOptimalPeriodLabels(rawLabels);
+              planMode = plan.mode;
+              orderedLabels = [...plan.labels];
+            }
+          }
+
+          let hasFoundCardData = false;
+          let consecutiveEmpty = 0;
+
+          for (const label of orderedLabels) {
+            if (signal.aborted || stoppedEarlyReason) break;
+            if (label) {
+              const liveTrigger = findPeriodDropdownTrigger();
+              if (liveTrigger && getCurrentPeriodText(liveTrigger) !== label) {
+                ui.statusText.textContent = `卡 ${ci + 1}/${targetPrefixes.length} (${shortCard}) · 切换到 ${label}…`;
+                const ok = await selectPeriodByLabel(liveTrigger, label, signal);
+                if (!ok) continue;
+              }
+            }
+
+            const histFound = findActiveStatementTable();
+            if (histFound) decorateRows(histFound);
+            const { items } = readTableItems(histFound);
+
+            if (items.length === 0) {
+              if (planMode === 'years') {
+                consecutiveEmpty++;
+                if ((hasFoundCardData && consecutiveEmpty >= MAX_CONSECUTIVE_EMPTY_YEARS) || (!hasFoundCardData && consecutiveEmpty >= 3)) {
+                  break;
+                }
+              }
+              continue;
+            }
+
+            const targetYear = planMode === 'years' ? extractPeriodYear(label) : null;
+            if (targetYear && !listMatchesYear(items, targetYear)) {
+              continue;
+            }
+
+            hasFoundCardData = true;
+            consecutiveEmpty = 0;
+
+            for (let i = 0; i < items.length; i++) {
+              if (signal.aborted || stoppedEarlyReason) break;
+              const item = items[i];
+              if (seenKeys.has(item.dedupeKey)) continue;
+              seenKeys.add(item.dedupeKey);
+
+              if (isUploadedInIndex(uploadedIndex, item.prefix, item.dateStr)) {
+                skipUploaded++;
+                if (item.checkbox) item.checkbox.checked = false;
+                setRowStatus(item, 'uploaded', '已入库', '账单站中已存在');
+                continue;
+              }
+
+              const filename = alloc(item.prefix, item.dateStr);
+              setRowStatus(item, 'loading', '下载中…');
+              ui.statusText.textContent = `卡 ${ci + 1}/${targetPrefixes.length} (${shortCard}) · ${label || ''} · ${item.dateStr}`;
+
+              try {
+                await downloadItemPdf(item, filename, signal);
+                doneCount++;
+                consecutiveErrors = 0;
+                if (item.checkbox) item.checkbox.checked = false;
+                setRowStatus(item, 'ok', '已保存', filename);
+              } catch (err) {
+                if (err.name === 'AbortError') {
+                  setRowStatus(item, '', '');
+                  break;
+                }
+                failCount++;
+                consecutiveErrors++;
+                const reason = err?.message || '下载失败';
+                setRowStatus(item, 'err', `失败：${reason}`, reason);
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                  stoppedEarlyReason = `连续失败 ${consecutiveErrors} 次（${reason}），已暂停`;
+                  break;
+                }
+              }
+
+              if (!signal.aborted) {
+                try {
+                  await sleep(DOWNLOAD_DELAY_MS, signal);
+                } catch (err) {
+                  if (err.name === 'AbortError') break;
+                }
+              }
+            }
+          }
+
+          if (!signal.aborted) {
+            const backBtn = findBackToOverviewButton();
+            if (backBtn) {
+              ui.statusText.textContent = '返回账户总览…';
+              backBtn.click();
+              await waitForCondition(
+                () => findActiveStatementTable()?.schema?.mode === 'overview',
+                LIST_LOAD_TIMEOUT_MS,
+                signal
+              );
+              await sleep(250, signal);
+            }
+          }
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          stoppedEarlyReason = err?.message || '全卡扫描失败';
+        }
+      }
+
+      const skipTag = skipUploaded > 0 ? `，已入库跳过 ${skipUploaded}` : '';
+      if (stoppedEarlyReason) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份${skipTag}）`;
+      } else if (signal.aborted) {
+        ui.statusText.className = 'cncbi-dl-status';
+        ui.statusText.textContent = `已停止（已保存 ${doneCount} 份${skipTag}）`;
+      } else if (failCount > 0) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = `${targetPrefixes.length} 张卡：下载 ${doneCount} 份，失败 ${failCount}${skipTag}`;
+      } else if (doneCount === 0 && skipUploaded > 0) {
+        ui.statusText.className = 'cncbi-dl-status is-done';
+        ui.statusText.textContent = `无需下载（${targetPrefixes.length} 张卡共 ${skipUploaded} 份均已入库）`;
+      } else {
+        ui.statusText.className = 'cncbi-dl-status is-done';
+        ui.statusText.textContent = `全卡完成：${targetPrefixes.length} 张卡共下 ${doneCount} 份${skipTag}`;
       }
     });
   }

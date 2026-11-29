@@ -17,6 +17,7 @@ const {
   extractLast4Digits,
   normalizeCardsSiteUrl,
   buildUploadedIndex,
+  isCreditCardLabel,
   isUploadedInIndex,
 } = require('./cncbi-estatement-downloader.user.js');
 
@@ -158,8 +159,16 @@ test('buildUploadedIndex and isUploadedInIndex match card statements and ignore 
     c2: { digits: '1234', statementDate: '2026-10-05', x: 1 },
   });
   assert.equal(index.count, 1);
+  assert.equal(index.digitsSet.has('1234'), true);
   assert.equal(isUploadedInIndex(index, '信银国际大湾区双币信用卡 - 6243000000001234', '2026-11-05'), true);
   assert.equal(isUploadedInIndex(index, '信银国际大湾区双币信用卡 - 6243000000001234', '2026-11-28'), true);
   assert.equal(isUploadedInIndex(index, '信银国际大湾区双币信用卡 - 6243000000001234', '2026-10-05'), false);
   assert.equal(isUploadedInIndex(index, '综合月结单', '2026-11-05'), false);
+});
+
+test('isCreditCardLabel identifies CNCBI credit cards and excludes consolidated deposit statements', () => {
+  const index = buildUploadedIndex({ c1: { digits: '1234', statementDate: '2026-11-05' } });
+  assert.equal(isCreditCardLabel('综合月结单', index), false);
+  assert.equal(isCreditCardLabel('信银国际大湾区双币信用卡 - 6243000000001234', index), true);
+  assert.equal(isCreditCardLabel('CNCBI Motion Credit Card - 5200000000009999', null), true);
 });
