@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         信银香港电子结单批量下载
 // @namespace    chase.cncbi-estatement-downloader
-// @version      0.1.0
-// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，拦截预览弹窗直接落盘，支持首页一键下载全部账户最新结单、以往结单页勾选批量下载与跨时段全量下载。
+// @version      0.2.0
+// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页一键下载全部账户最新结单、以往结单页勾选批量下载与跨时段全量下载；并在登录页解除右键/粘贴限制及修正 Bitwarden 自动填充属性。
 // @license      MIT
 // @match        https://ibanking.cncbinternational.com/ibanking/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // @homepageURL  https://github.com/chasezhang1999/cncbi-estatement-downloader
 // @supportURL   https://github.com/chasezhang1999/cncbi-estatement-downloader/issues
@@ -135,6 +135,37 @@
     return false;
   }
 
+  function classifyLoginInputs(descriptors) {
+    let userIdx = -1;
+    let passIdx = -1;
+
+    for (let i = 0; i < descriptors.length; i++) {
+      const d = descriptors[i];
+      const hint = cleanText(d.hint || '');
+      const cls = String(d.className || '');
+      const type = String(d.type || 'text').toLowerCase();
+
+      if (passIdx < 0 && (type === 'password' || /\btext-s\b/.test(cls) || /password|密码|密碼|\bpin\b/i.test(hint))) {
+        passIdx = i;
+        continue;
+      }
+      if (userIdx < 0 && (/login\s*id|user\s*name|user\s*id|登入名称|登入名稱|登录名|登入名|用户名|用戶名/i.test(hint) || d.maxLength === 15)) {
+        userIdx = i;
+      }
+    }
+
+    if (descriptors.length === 2) {
+      if (userIdx < 0 && passIdx === 1) userIdx = 0;
+      else if (passIdx < 0 && userIdx === 0) passIdx = 1;
+      else if (userIdx < 0 && passIdx < 0) {
+        userIdx = 0;
+        passIdx = 1;
+      }
+    }
+
+    return { userIdx, passIdx };
+  }
+
   // Export pure helpers for Node.js unit tests without affecting browser runtime.
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -146,6 +177,7 @@
       isStatementUrl,
       createFilenameAllocator,
       isPdfBuffer,
+      classifyLoginInputs,
     };
     return;
   }
@@ -458,7 +490,102 @@
       .cncbi-dl-tag.is-ok { color: #157347; }
       .cncbi-dl-tag.is-err { color: #b42318; }
     `;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Login page Bitwarden / password manager autofill compatibility
+  // ---------------------------------------------------------------------------
+  function isOnLoginPage() {
+    return /\/ibanking\/login/i.test(location.pathname);
+  }
+
+  function getInputHintText(input) {
+    const parts = [
+      input.getAttribute('aria-label'),
+      input.getAttribute('placeholder'),
+    ];
+    if (input.id) {
+      try {
+        const label = document.querySelector(`label[for="${CSS.escape(input.id)}"]`);
+        if (label) parts.push(label.textContent);
+      } catch (_) {
+        // Ignore invalid CSS selector characters.
+      }
+    }
+    const wrapper = input.closest('[class*="field" i], [class*="form-item" i], [class*="input" i]')?.parentElement
+      || input.parentElement?.parentElement;
+    if (wrapper) {
+      parts.push(cleanText(wrapper.textContent).slice(0, 80));
+    }
+    return parts.filter(Boolean).join(' ');
+  }
+
+  function enhanceLoginInputs() {
+    if (!isOnLoginPage()) return;
+
+    if (document.oncontextmenu) document.oncontextmenu = null;
+    if (document.body?.hasAttribute('oncontextmenu')) {
+      document.body.removeAttribute('oncontextmenu');
+    }
+    if (document.body?.oncontextmenu) document.body.oncontextmenu = null;
+
+    const candidates = [...document.querySelectorAll('input')].filter((el) => {
+      const t = (el.type || 'text').toLowerCase();
+      return (t === 'text' || t === 'password') && !el.disabled && !el.readOnly && !el.closest('aside, nav');
+    });
+    if (candidates.length === 0) return;
+
+    const descriptors = candidates.map((el) => ({
+      type: el.type,
+      className: el.className,
+      maxLength: el.maxLength,
+      hint: getInputHintText(el),
+    }));
+    const { userIdx, passIdx } = classifyLoginInputs(descriptors);
+
+    const userInput = userIdx >= 0 ? candidates[userIdx] : null;
+    if (userInput) {
+      if (userInput.getAttribute('name') !== 'cncbi-username') {
+        userInput.setAttribute('name', 'cncbi-username');
+      }
+      if (userInput.getAttribute('autocomplete') !== 'username') {
+        userInput.setAttribute('autocomplete', 'username');
+      }
+      if (!userInput.getAttribute('aria-label')) {
+        userInput.setAttribute('aria-label', 'username');
+      }
+    }
+
+    const passInput = passIdx >= 0 ? candidates[passIdx] : null;
+    if (passInput) {
+      if (passInput.getAttribute('name') !== 'cncbi-password') {
+        passInput.setAttribute('name', 'cncbi-password');
+      }
+      if (passInput.getAttribute('autocomplete') !== 'current-password') {
+        passInput.setAttribute('autocomplete', 'current-password');
+      }
+      if (!passInput.getAttribute('aria-label')) {
+        passInput.setAttribute('aria-label', 'password');
+      }
+      if (passInput.type === 'text' && !passInput.dataset.cncbiTypePatched) {
+        passInput.dataset.cncbiTypePatched = '1';
+        passInput.type = 'password';
+      }
+    }
+  }
+
+  function installLoginAutofillHelpers() {
+    if (window.__cncbiDlLoginHelpersInstalled) return;
+    window.__cncbiDlLoginHelpersInstalled = true;
+
+    const allowEventOnLogin = (e) => {
+      if (isOnLoginPage()) {
+        e.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener('contextmenu', allowEventOnLogin, true);
+    window.addEventListener('paste', allowEventOnLogin, true);
   }
 
   function isOnEstatementPage() {
@@ -1149,9 +1276,11 @@
   // SPA lifecycle bootstrap
   // ---------------------------------------------------------------------------
   installRuntimeHooks();
+  installLoginAutofillHelpers();
 
   let mountTimer = null;
   function scheduleMount() {
+    enhanceLoginInputs();
     clearTimeout(mountTimer);
     mountTimer = setTimeout(mountIfNeeded, 150);
   }
@@ -1169,11 +1298,25 @@
     return res;
   };
 
-  const observer = new MutationObserver(scheduleMount);
-  observer.observe(document.body || document.documentElement, {
-    childList: true,
-    subtree: true,
-  });
+  function startObserver() {
+    const root = document.documentElement || document.body;
+    if (!root) {
+      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      enhanceLoginInputs();
+      clearTimeout(mountTimer);
+      mountTimer = setTimeout(mountIfNeeded, 150);
+    });
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+    });
+    scheduleMount();
+  }
+
   window.addEventListener('popstate', scheduleMount);
-  scheduleMount();
+  document.addEventListener('DOMContentLoaded', scheduleMount);
+  startObserver();
 })();

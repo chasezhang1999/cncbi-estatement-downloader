@@ -9,6 +9,7 @@ const {
   isStatementUrl,
   createFilenameAllocator,
   isPdfBuffer,
+  classifyLoginInputs,
 } = require('./cncbi-estatement-downloader.user.js');
 
 test('parseDateLabel handles DD/MM/YYYY and Chinese dates', () => {
@@ -77,4 +78,30 @@ test('isPdfBuffer verifies %PDF- header and rejects HTML', () => {
 test('cleanText and sanitizeFilenamePart sanitize strings', () => {
   assert.equal(cleanText('  综合\u00a0月结单 '), '综合 月结单');
   assert.equal(sanitizeFilenamePart('A/B:C*D?'), 'A-B-C-D');
+});
+
+test('classifyLoginInputs identifies CNCBI login ID and masked text-s password inputs', () => {
+  assert.deepEqual(
+    classifyLoginInputs([
+      { type: 'text', className: '', maxLength: 15, hint: 'Login ID' },
+      { type: 'text', className: 'text-s', maxLength: -1, hint: 'Password' },
+    ]),
+    { userIdx: 0, passIdx: 1 }
+  );
+
+  assert.deepEqual(
+    classifyLoginInputs([
+      { type: 'text', className: '', maxLength: 15, hint: '登入名称' },
+      { type: 'text', className: 'text-s', maxLength: -1, hint: '密码' },
+    ]),
+    { userIdx: 0, passIdx: 1 }
+  );
+
+  assert.deepEqual(
+    classifyLoginInputs([
+      { type: 'text', className: '', maxLength: -1, hint: '' },
+      { type: 'text', className: '', maxLength: -1, hint: '' },
+    ]),
+    { userIdx: 0, passIdx: 1 }
+  );
 });
