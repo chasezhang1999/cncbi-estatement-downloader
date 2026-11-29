@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信银香港电子结单批量下载
 // @namespace    chase.cncbi-estatement-downloader
-// @version      0.3.0
+// @version      0.3.1
 // @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页一键下载全部账户最新、以往结单页按年份全量下载、登录后自动直达结单页，并在登录页解除右键/粘贴限制及修正 Bitwarden 自动填充属性。
 // @license      MIT
 // @match        https://ibanking.cncbinternational.com/ibanking/*
@@ -939,15 +939,44 @@
     }
   }
 
-  function findSidebarElement(regex) {
-    const candidates = document.querySelectorAll(
-      'aside a, aside li, aside div, aside span, nav a, nav li, [class*="menu" i] li, [class*="menu" i] a, [class*="menu" i] div, [class*="menu" i] span'
-    );
-    for (const el of candidates) {
-      if (el.offsetParent === null || el.children.length > 2) continue;
-      if (regex.test(cleanText(el.textContent))) return el;
+  function isTrulyVisible(el) {
+    if (!el || el.offsetParent === null) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) return false;
+    const cs = getComputedStyle(el);
+    if (cs.visibility === 'hidden' || cs.opacity === '0') return false;
+    let cur = el.parentElement;
+    for (let depth = 0; cur && depth < 8; depth++, cur = cur.parentElement) {
+      const pcs = getComputedStyle(cur);
+      if (pcs.display === 'none' || pcs.visibility === 'hidden') return false;
+      if ((pcs.overflow === 'hidden' || pcs.overflowY === 'hidden') && cur.getBoundingClientRect().height < 4) {
+        return false;
+      }
     }
-    return null;
+    return true;
+  }
+
+  function findSidebarElement(regex, requireVisible = true) {
+    const candidates = document.querySelectorAll(
+      'aside a, aside li, aside div, aside span, nav a, nav li, [class*="menu" i] li, [class*="menu" i] a, [class*="menu" i] div, [class*="menu" i] span, [class*="sidebar" i] a, [class*="sidebar" i] li, [class*="sidebar" i] div, [class*="sidebar" i] span'
+    );
+    let best = null;
+    let bestScore = -1;
+    for (const el of candidates) {
+      if (el.children.length > 2) continue;
+      if (requireVisible ? !isTrulyVisible(el) : el.offsetParent === null) continue;
+      const text = cleanText(el.textContent);
+      if (!text || text.length > 40 || !regex.test(text)) continue;
+      // Prefer the innermost element so click() bubbles up through every Vue @click listener.
+      let depth = 0;
+      for (let p = el.parentElement; p; p = p.parentElement) depth++;
+      const score = (el.children.length === 0 ? 1000 : 0) + depth;
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    }
+    return best;
   }
 
   function isLoggedInShellVisible() {
@@ -958,30 +987,64 @@
     );
   }
 
+  function tryVueRouterPush(path) {
+    try {
+      const appRoot = document.querySelector('#app') || [...document.body.children].find((el) => el.__vue_app__);
+      const router = appRoot?.__vue_app__?.config?.globalProperties?.$router;
+      if (router && typeof router.push === 'function') {
+        router.push(path);
+        return true;
+      }
+    } catch (_) {
+      // Ignore router access errors.
+    }
+    return false;
+  }
+
+  async function waitForEstatementRoute(timeoutMs = 700) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (location.pathname.includes('/estatement')) return true;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    return location.pathname.includes('/estatement');
+  }
+
   async function goToEstatementPage() {
-    if (isOnEstatementPage()) return true;
+    if (location.pathname.includes('/estatement')) return true;
 
     const estmtRe = /查看电子结单|查看電子結單|电子结单\s*[\/／]\s*通知书|電子結單\s*[\/／]\s*通知書|View\s*e-?Statement/i;
-    let link = findSidebarElement(estmtRe);
+    let link = findSidebarElement(estmtRe, true);
     if (link) {
       link.click();
-      return true;
+      if (await waitForEstatementRoute(700)) return true;
     }
 
-    const parentMenu = findSidebarElement(/^(账户及存款|賬戶及存款|Accounts?\s*(&|and)\s*Deposits?)$/i);
+    const parentMenu = findSidebarElement(/^(账户及存款|賬戶及存款|Accounts?\s*(&|and)\s*Deposits?)$/i, true);
     if (parentMenu) {
       parentMenu.click();
       for (let i = 0; i < 15; i++) {
         await new Promise((r) => setTimeout(r, 100));
-        link = findSidebarElement(estmtRe);
+        link = findSidebarElement(estmtRe, true);
         if (link) {
           link.click();
-          return true;
+          if (await waitForEstatementRoute(700)) return true;
+          break;
         }
       }
     }
 
-    location.assign(`/ibanking/accounts/estatement?timestamp=${Date.now()}`);
+    // Fallback 1: Vue 3 router push (no full reload).
+    const targetUrl = `/ibanking/accounts/estatement?timestamp=${Date.now()}`;
+    if (tryVueRouterPush(`/accounts/estatement?timestamp=${Date.now()}`)) {
+      if (await waitForEstatementRoute(700)) return true;
+    }
+    if (tryVueRouterPush(targetUrl)) {
+      if (await waitForEstatementRoute(700)) return true;
+    }
+
+    // Fallback 2: direct URL navigation.
+    location.assign(targetUrl);
     return true;
   }
 
@@ -1001,8 +1064,15 @@
       btn.type = 'button';
       btn.textContent = '直达电子结单';
       btn.title = '一键跳转到电子结单/通知书页面';
-      btn.addEventListener('click', () => {
-        goToEstatementPage();
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = '跳转中…';
+        try {
+          await goToEstatementPage();
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '直达电子结单';
+        }
       });
       floatShortcutEl.append(btn);
     }
