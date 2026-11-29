@@ -14,6 +14,10 @@ const {
   formatYearsSummary,
   listMatchesYear,
   classifyLoginInputs,
+  extractLast4Digits,
+  normalizeCardsSiteUrl,
+  buildUploadedIndex,
+  isUploadedInIndex,
 } = require('./cncbi-estatement-downloader.user.js');
 
 test('parseDateLabel handles DD/MM/YYYY and Chinese dates', () => {
@@ -138,4 +142,24 @@ test('formatYearsSummary formats non-empty years concisely', () => {
   assert.equal(formatYearsSummary(['2026']), '2026');
   assert.equal(formatYearsSummary(['2026年', '2025年']), '2026、2025');
   assert.equal(formatYearsSummary(['2026', '2025', '2024']), '2026–2024，共 3 年');
+});
+
+test('extractLast4Digits and normalizeCardsSiteUrl handle card numbers and site origins', () => {
+  assert.equal(extractLast4Digits('信银国际大湾区双币信用卡 - 6243000000001234'), '1234');
+  assert.equal(extractLast4Digits('综合月结单'), '');
+  assert.equal(normalizeCardsSiteUrl('cards.example.com/app'), 'https://cards.example.com');
+  assert.equal(normalizeCardsSiteUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeCardsSiteUrl(''), '');
+});
+
+test('buildUploadedIndex and isUploadedInIndex match card statements and ignore non-card accounts/tombstones', () => {
+  const index = buildUploadedIndex({
+    c1: { digits: '1234', statementDate: '2026-11-05' },
+    c2: { digits: '1234', statementDate: '2026-10-05', x: 1 },
+  });
+  assert.equal(index.count, 1);
+  assert.equal(isUploadedInIndex(index, '信银国际大湾区双币信用卡 - 6243000000001234', '2026-11-05'), true);
+  assert.equal(isUploadedInIndex(index, '信银国际大湾区双币信用卡 - 6243000000001234', '2026-11-28'), true);
+  assert.equal(isUploadedInIndex(index, '信银国际大湾区双币信用卡 - 6243000000001234', '2026-10-05'), false);
+  assert.equal(isUploadedInIndex(index, '综合月结单', '2026-11-05'), false);
 });

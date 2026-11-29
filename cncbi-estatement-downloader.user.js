@@ -1,12 +1,17 @@
 // ==UserScript==
 // @name         信银香港电子结单批量下载
 // @namespace    chase.cncbi-estatement-downloader
-// @version      0.3.4
-// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页一键下载全部账户最新、以往结单页按年份全量下载、登录后自动直达结单页，并在登录页解除右键/粘贴限制及修正 Bitwarden 自动填充属性。
+// @version      0.4.0
+// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页一键下载全部账户最新、以往结单页按年份全量下载、登录后自动直达结单页、关联个人账单站自动标重只勾选未上传，并在登录页解除右键/粘贴限制及修正 Bitwarden 自动填充属性。
 // @license      MIT
 // @match        https://ibanking.cncbinternational.com/ibanking/*
 // @run-at       document-start
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        unsafeWindow
+// @connect      *
 // @homepageURL  https://github.com/chasezhang1999/cncbi-estatement-downloader
 // @supportURL   https://github.com/chasezhang1999/cncbi-estatement-downloader/issues
 // @updateURL    https://raw.githubusercontent.com/chasezhang1999/cncbi-estatement-downloader/main/cncbi-estatement-downloader.user.js
@@ -27,6 +32,8 @@
   const FLOAT_ID = 'cncbi-dl-float';
   const STORAGE_AUTO_JUMP = 'cncbi_dl_auto_jump';
   const SESSION_AUTO_JUMPED = 'cncbi_dl_auto_jumped';
+  const SESSION_LAST_ACCOUNT = 'cncbi_dl_last_account';
+  const GM_CARDS_SITE_URL = 'cardsSiteUrl';
 
   function cleanText(text) {
     return String(text || '')
@@ -203,6 +210,53 @@
     return { userIdx, passIdx };
   }
 
+  function extractLast4Digits(text) {
+    const matches = String(text || '').match(/\d{4,}/g);
+    if (!matches || matches.length === 0) return '';
+    return matches[matches.length - 1].slice(-4);
+  }
+
+  function normalizeCardsSiteUrl(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const u = new URL(withProto);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+      return u.origin;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function buildUploadedIndex(statementsObj) {
+    const exactKeys = new Set();
+    const ymKeys = new Set();
+    let count = 0;
+    for (const st of Object.values(statementsObj || {})) {
+      if (!st || st.x) continue;
+      const digits = extractLast4Digits(st.digits);
+      const dm = String(st.statementDate || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
+      if (!digits || !dm) continue;
+      const ym = dm[1];
+      ymKeys.add(`${digits}|${ym}`);
+      if (dm[2]) exactKeys.add(`${digits}|${ym}-${dm[2]}`);
+      count++;
+    }
+    return { exactKeys, ymKeys, count };
+  }
+
+  function isUploadedInIndex(index, accountLabel, dateStr) {
+    if (!index || index.count === 0) return false;
+    const digits = extractLast4Digits(accountLabel);
+    if (!digits) return false;
+    const m = String(dateStr || '').match(/(20\d{2}-\d{2})(?:-(\d{2}))?/);
+    if (!m) return false;
+    const ym = m[1];
+    if (m[2] && index.exactKeys.has(`${digits}|${ym}-${m[2]}`)) return true;
+    return index.ymKeys.has(`${digits}|${ym}`);
+  }
+
   // Export pure helpers for Node.js unit tests without affecting browser runtime.
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -219,36 +273,103 @@
       formatYearsSummary,
       listMatchesYear,
       classifyLoginInputs,
+      extractLast4Digits,
+      normalizeCardsSiteUrl,
+      buildUploadedIndex,
+      isUploadedInIndex,
     };
     return;
   }
 
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  function gmGet(key, fallback = '') {
+    try {
+      return typeof GM_getValue === 'function' ? GM_getValue(key, fallback) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function gmSet(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') GM_setValue(key, value);
+    } catch (_) {}
+  }
+
+  function fetchCardsUploadedIndex(siteUrl) {
+    return new Promise((resolve) => {
+      if (!siteUrl || typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ ok: false, reason: 'unconfigured' });
+        return;
+      }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: `${siteUrl}/api/state`,
+        anonymous: false,
+        timeout: 10000,
+        onload(res) {
+          if (res.status === 401 || res.status === 403) {
+            resolve({ ok: false, authRequired: true });
+            return;
+          }
+          if (res.status < 200 || res.status >= 300) {
+            resolve({ ok: false, reason: `HTTP ${res.status}` });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(res.responseText);
+            resolve({ ok: true, index: buildUploadedIndex(parsed?.data?.statements || {}) });
+          } catch (_) {
+            resolve({ ok: false, reason: '解析失败' });
+          }
+        },
+        onerror() { resolve({ ok: false, reason: '连接失败' }); },
+        ontimeout() { resolve({ ok: false, reason: '超时' }); },
+      });
+    });
+  }
+
+  function loadPersistedAccountLabel() {
+    try {
+      return sessionStorage.getItem(SESSION_LAST_ACCOUNT) || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function savePersistedAccountLabel(label) {
+    try {
+      if (label) sessionStorage.setItem(SESSION_LAST_ACCOUNT, label);
+    } catch (_) {}
+  }
+
   // ---------------------------------------------------------------------------
-  // Runtime hooks: capture GetStatement.aspx from window.open ONLY while a
+  // Runtime hooks: capture GetStatement.aspx from pageWin.open ONLY while a
   // batch download is running, and passively track statement list XHR reloads.
   // ---------------------------------------------------------------------------
   const runtime = {
-    origWindowOpen: window.open.bind(window),
-    origAnchorClick: HTMLAnchorElement.prototype.click,
+    origWindowOpen: pageWin.open.bind(pageWin),
+    origAnchorClick: pageWin.HTMLAnchorElement.prototype.click,
     listSeq: 0,
     listWaiters: new Set(),
     activeCapture: null,
-    lastClickedAccountLabel: '',
+    lastClickedAccountLabel: loadPersistedAccountLabel(),
   };
 
   function installRuntimeHooks() {
-    if (window.__cncbiDlHooksInstalled) return;
-    window.__cncbiDlHooksInstalled = true;
+    if (pageWin.__cncbiDlHooksInstalled) return;
+    pageWin.__cncbiDlHooksInstalled = true;
 
-    const origXhrOpen = XMLHttpRequest.prototype.open;
-    const origXhrSend = XMLHttpRequest.prototype.send;
+    const origXhrOpen = pageWin.XMLHttpRequest.prototype.open;
+    const origXhrSend = pageWin.XMLHttpRequest.prototype.send;
 
-    XMLHttpRequest.prototype.open = function (method, url) {
+    pageWin.XMLHttpRequest.prototype.open = function (method, url) {
       this.__cncbiDlUrl = String(url || '');
       return origXhrOpen.apply(this, arguments);
     };
 
-    XMLHttpRequest.prototype.send = function () {
+    pageWin.XMLHttpRequest.prototype.send = function () {
       const url = this.__cncbiDlUrl || '';
       if (/\/statement\//i.test(url)) {
         if (/statementUrl/i.test(url)) {
@@ -276,12 +397,12 @@
       return origXhrSend.apply(this, arguments);
     };
 
-    window.open = function (url) {
+    pageWin.open = function (url) {
       if (runtime.activeCapture && isStatementUrl(url)) {
         runtime.activeCapture.resolve(String(url));
         return { closed: true, focus() {}, close() {} };
       }
-      return runtime.origWindowOpen.apply(window, arguments);
+      return runtime.origWindowOpen.apply(pageWin, arguments);
     };
   }
 
@@ -405,7 +526,7 @@
   async function downloadItemPdf(item, filename, signal) {
     const pdfUrl = await captureStatementUrlByClick(item.actionEl, signal);
 
-    const res = await fetch(pdfUrl, {
+    const res = await pageWin.fetch(pdfUrl, {
       method: 'GET',
       credentials: 'include',
       signal,
@@ -529,7 +650,12 @@
       }
       .cncbi-dl-tag.is-loading { color: #666; }
       .cncbi-dl-tag.is-ok { color: #157347; }
+      .cncbi-dl-tag.is-uploaded { color: #0f766e; }
       .cncbi-dl-tag.is-err { color: #b42318; }
+      #${BAR_ID} .cncbi-dl-link.is-warn {
+        border-color: #d97706;
+        color: #b45309;
+      }
       #${BAR_ID} .cncbi-dl-opt {
         display: inline-flex;
         align-items: center;
@@ -669,16 +795,16 @@
   }
 
   function installLoginAutofillHelpers() {
-    if (window.__cncbiDlLoginHelpersInstalled) return;
-    window.__cncbiDlLoginHelpersInstalled = true;
+    if (pageWin.__cncbiDlLoginHelpersInstalled) return;
+    pageWin.__cncbiDlLoginHelpersInstalled = true;
 
     const allowEventOnLogin = (e) => {
       if (isOnLoginPage()) {
         e.stopImmediatePropagation();
       }
     };
-    window.addEventListener('contextmenu', allowEventOnLogin, true);
-    window.addEventListener('paste', allowEventOnLogin, true);
+    pageWin.addEventListener('contextmenu', allowEventOnLogin, true);
+    pageWin.addEventListener('paste', allowEventOnLogin, true);
   }
 
   function isOnEstatementPage() {
@@ -780,6 +906,7 @@
           const capturedPrefix = prefix;
           pastEl.addEventListener('click', () => {
             runtime.lastClickedAccountLabel = capturedPrefix;
+            savePersistedAccountLabel(capturedPrefix);
           });
         }
       }
@@ -1015,7 +1142,7 @@
 
   function tryVueRouterPush(path) {
     try {
-      const appRoot = document.querySelector('#app') || [...document.body.children].find((el) => el.__vue_app__);
+      const appRoot = pageWin.document.querySelector('#app') || [...pageWin.document.body.children].find((el) => el.__vue_app__);
       const router = appRoot?.__vue_app__?.config?.globalProperties?.$router;
       if (router && typeof router.push === 'function') {
         router.push(path);
@@ -1070,7 +1197,7 @@
     }
 
     // Fallback 2: direct URL navigation.
-    location.assign(targetUrl);
+    pageWin.location.assign(targetUrl);
     return true;
   }
 
@@ -1134,6 +1261,110 @@
   let activeTask = null; // 'selected' | 'allPeriods' | 'latest' | null
   let abortController = null;
   let ui = null;
+  let uploadedIndex = null;
+  let cardsSyncState = 'idle'; // 'idle' | 'syncing' | 'ok' | 'auth' | 'error'
+  let cardsInitialSyncDone = false;
+
+  function updateCardsButton() {
+    if (!ui?.btnCards) return;
+    const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+    ui.btnCards.classList.remove('is-warn');
+    if (!siteUrl) {
+      ui.btnCards.textContent = '关联账单站';
+      ui.btnCards.title = '配置个人账单站地址，自动标出已入库结单并只勾选未上传项';
+      return;
+    }
+    if (cardsSyncState === 'syncing') {
+      ui.btnCards.textContent = '同步中…';
+      ui.btnCards.title = `正在读取 ${siteUrl}`;
+    } else if (cardsSyncState === 'auth') {
+      ui.btnCards.textContent = '账单站未登录';
+      ui.btnCards.classList.add('is-warn');
+      ui.btnCards.title = `点击打开 ${siteUrl} 登录后再回来点同步（按住 Option/Alt 点击修改地址）`;
+    } else if (cardsSyncState === 'error') {
+      ui.btnCards.textContent = '账单站重试';
+      ui.btnCards.classList.add('is-warn');
+      ui.btnCards.title = `读取 ${siteUrl} 失败，点击重试（按住 Option/Alt 点击修改地址）`;
+    } else {
+      const { items } = readTableItems(findActiveStatementTable());
+      const matched = items.filter((it) => it.tr.dataset.cncbiDlUploaded === '1').length;
+      ui.btnCards.textContent = matched > 0 ? `已入库 ${matched} ↻` : '账单站 ↻';
+      ui.btnCards.title = `已关联 ${siteUrl}（点击刷新；按住 Option/Alt 点击修改地址）`;
+    }
+  }
+
+  async function syncCardsSite() {
+    const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+    if (!siteUrl) {
+      uploadedIndex = null;
+      cardsSyncState = 'idle';
+      updateCardsButton();
+      return;
+    }
+    cardsSyncState = 'syncing';
+    updateCardsButton();
+    const res = await fetchCardsUploadedIndex(siteUrl);
+    if (res.ok) {
+      uploadedIndex = res.index;
+      cardsSyncState = 'ok';
+      const found = findActiveStatementTable();
+      if (found) {
+        for (const it of readTableItems(found).items) {
+          delete it.tr.dataset.cncbiDlUploadApplied;
+        }
+        decorateRows(found);
+      } else {
+        updateCardsButton();
+      }
+      syncUI();
+    } else if (res.authRequired) {
+      uploadedIndex = null;
+      cardsSyncState = 'auth';
+      updateCardsButton();
+    } else {
+      uploadedIndex = null;
+      cardsSyncState = 'error';
+      updateCardsButton();
+    }
+  }
+
+  function promptConfigureCardsSite() {
+    const current = gmGet(GM_CARDS_SITE_URL, '');
+    const input = pageWin.prompt('输入你的账单站地址（如 https://cards.example.com），留空清除关联：', current);
+    if (input === null) return;
+    const normalized = normalizeCardsSiteUrl(input);
+    if (input.trim() && !normalized) {
+      if (ui) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = '网址格式无效';
+      }
+      return;
+    }
+    gmSet(GM_CARDS_SITE_URL, normalized);
+    if (!normalized) {
+      uploadedIndex = null;
+      cardsSyncState = 'idle';
+      const found = findActiveStatementTable();
+      if (found) {
+        for (const it of readTableItems(found).items) {
+          if (it.tr.dataset.cncbiDlUploaded === '1') {
+            it.tr.dataset.cncbiDlUploaded = '0';
+            delete it.tr.dataset.cncbiDlUploadApplied;
+            if (it.checkbox) it.checkbox.checked = true;
+            if (it.statusEl?.classList.contains('is-uploaded')) setRowStatus(it, '', '');
+          }
+        }
+      }
+      updateCardsButton();
+      syncUI();
+      return;
+    }
+    syncCardsSite();
+  }
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('设置账单站地址', promptConfigureCardsSite);
+  }
 
   function buildToolbar() {
     injectStyles();
@@ -1176,6 +1407,10 @@
     const sep2 = document.createElement('span');
     sep2.className = 'cncbi-dl-sep';
 
+    const btnCards = document.createElement('button');
+    btnCards.type = 'button';
+    btnCards.className = 'cncbi-dl-link';
+
     const autoJumpLabel = document.createElement('label');
     autoJumpLabel.className = 'cncbi-dl-opt';
     autoJumpLabel.title = '每次登录信银网银后自动跳转到电子结单页（单次会话仅自动跳一次）';
@@ -1197,6 +1432,7 @@
       btnNone,
       btnRetry,
       sep2,
+      btnCards,
       autoJumpLabel,
       statusText
     );
@@ -1215,10 +1451,24 @@
       btnAll,
       btnNone,
       btnRetry,
+      btnCards,
       autoJumpCb,
       statusText,
       actionButtons,
     };
+
+    btnCards.addEventListener('click', (e) => {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl || e.altKey) {
+        promptConfigureCardsSite();
+        return;
+      }
+      if (cardsSyncState === 'auth') {
+        pageWin.open(`${siteUrl}/`, '_blank');
+        return;
+      }
+      syncCardsSite();
+    });
 
     btnAll.addEventListener('click', () => {
       const { items } = readTableItems(findActiveStatementTable());
@@ -1257,6 +1507,9 @@
 
     for (const it of items) {
       const filename = alloc(it.prefix, it.dateStr);
+      const itemKey = `${it.mode}|${it.prefix}|${it.dateStr}`;
+      const isReusedNode = Boolean(it.tr.dataset.cncbiDlItemKey && it.tr.dataset.cncbiDlItemKey !== itemKey);
+      it.tr.dataset.cncbiDlItemKey = itemKey;
       it.tr.dataset.cncbiDlFilename = filename;
 
       if (!it.checkbox && it.anchorCell) {
@@ -1270,14 +1523,47 @@
         it.anchorCell.prepend(cb);
       } else if (it.checkbox) {
         it.checkbox.title = filename;
+        if (isReusedNode) it.checkbox.checked = true;
       }
 
       if (!it.statusEl && it.anchorCell) {
         const tag = document.createElement('span');
         tag.className = 'cncbi-dl-tag';
         it.anchorCell.append(tag);
+      } else if (isReusedNode) {
+        setRowStatus(it, '', '');
+      }
+
+      if (isReusedNode) {
+        delete it.tr.dataset.cncbiDlUploadApplied;
+        it.tr.dataset.cncbiDlUploaded = '0';
+        it.tr.dataset.cncbiDlFailed = '0';
+      }
+
+      if (uploadedIndex) {
+        const uploaded = isUploadedInIndex(uploadedIndex, it.prefix, it.dateStr);
+        const wasUploaded = it.tr.dataset.cncbiDlUploaded === '1';
+        it.tr.dataset.cncbiDlUploaded = uploaded ? '1' : '0';
+        if (uploaded && it.tr.dataset.cncbiDlUploadApplied !== itemKey) {
+          it.tr.dataset.cncbiDlUploadApplied = itemKey;
+          const cb = it.anchorCell?.querySelector(':scope > .cncbi-dl-cb');
+          if (cb) cb.checked = false;
+          const tag = it.anchorCell?.querySelector(':scope > .cncbi-dl-tag');
+          if (tag && (!tag.textContent || tag.classList.contains('is-uploaded'))) {
+            setRowStatus(it, 'uploaded', '已入库', '账单站中已存在');
+          }
+        } else if (!uploaded && wasUploaded) {
+          delete it.tr.dataset.cncbiDlUploadApplied;
+          const tag = it.anchorCell?.querySelector(':scope > .cncbi-dl-tag');
+          if (tag?.classList.contains('is-uploaded')) {
+            setRowStatus(it, '', '');
+            const cb = it.anchorCell?.querySelector(':scope > .cncbi-dl-cb');
+            if (cb) cb.checked = true;
+          }
+        }
       }
     }
+    updateCardsButton();
   }
 
   function syncUI() {
@@ -1317,6 +1603,7 @@
     ui.btnAll.disabled = running || items.length === 0;
     ui.btnNone.disabled = running || items.length === 0;
     ui.btnRetry.disabled = running;
+    if (ui.btnCards) ui.btnCards.disabled = running;
     ui.btnRetry.style.display = failedCount > 0 ? '' : 'none';
 
     for (const it of items) {
@@ -1337,7 +1624,15 @@
     const found = findActiveStatementTable();
     if (!found || !found.table.parentElement) return;
 
-    if (!ui) buildToolbar();
+    if (!ui) {
+      buildToolbar();
+      updateCardsButton();
+    }
+
+    if (!cardsInitialSyncDone) {
+      cardsInitialSyncDone = true;
+      syncCardsSite();
+    }
 
     if (!ui.bar.isConnected || ui.bar.nextElementSibling !== found.table) {
       if (!activeTask || !ui.bar.isConnected) {
@@ -1493,6 +1788,7 @@
       const periodsWithData = [];
       let planMode = 'years';
       let doneCount = 0;
+      let skipUploaded = 0;
       let failCount = 0;
       let consecutiveErrors = 0;
       let consecutiveEmpty = 0;
@@ -1540,6 +1836,11 @@
             continue;
           }
 
+          const targetYear = planMode === 'years' ? extractPeriodYear(label) : null;
+          if (targetYear && !listMatchesYear(items, targetYear)) {
+            continue;
+          }
+
           hasFoundAnyData = true;
           consecutiveEmpty = 0;
           periodsWithData.push(label);
@@ -1549,6 +1850,13 @@
             const item = items[i];
             if (seenKeys.has(item.dedupeKey)) continue;
             seenKeys.add(item.dedupeKey);
+
+            if (uploadedIndex && isUploadedInIndex(uploadedIndex, item.prefix, item.dateStr)) {
+              skipUploaded++;
+              if (item.checkbox) item.checkbox.checked = false;
+              setRowStatus(item, 'uploaded', '已入库', '账单站中已存在');
+              continue;
+            }
 
             const filename = alloc(item.prefix, item.dateStr);
             setRowStatus(item, 'loading', '下载中…');
@@ -1602,18 +1910,22 @@
       const scopeSummary = planMode === 'years'
         ? formatYearsSummary(periodsWithData)
         : `${periodsWithData.length} 个时段`;
+      const skipTag = skipUploaded > 0 ? `，已入库跳过 ${skipUploaded}` : '';
       if (stoppedEarlyReason) {
         ui.statusText.className = 'cncbi-dl-status is-error';
-        ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份）`;
+        ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份${skipTag}）`;
       } else if (signal.aborted) {
         ui.statusText.className = 'cncbi-dl-status';
-        ui.statusText.textContent = `已停止（已保存 ${doneCount} 份）`;
+        ui.statusText.textContent = `已停止（已保存 ${doneCount} 份${skipTag}）`;
       } else if (failCount > 0) {
         ui.statusText.className = 'cncbi-dl-status is-error';
-        ui.statusText.textContent = `${scopeSummary}：完成 ${doneCount} 份，失败 ${failCount}`;
+        ui.statusText.textContent = `${scopeSummary}：完成 ${doneCount} 份，失败 ${failCount}${skipTag}`;
+      } else if (doneCount === 0 && skipUploaded > 0) {
+        ui.statusText.className = 'cncbi-dl-status is-done';
+        ui.statusText.textContent = `无需下载（${scopeSummary} 共 ${skipUploaded} 份均已入库）`;
       } else {
         ui.statusText.className = 'cncbi-dl-status is-done';
-        ui.statusText.textContent = `全部完成 ${doneCount} 份（${scopeSummary}）`;
+        ui.statusText.textContent = `全部完成 ${doneCount} 份（${scopeSummary}${skipTag}）`;
       }
     });
   }
@@ -1631,14 +1943,14 @@
     mountTimer = setTimeout(mountIfNeeded, 150);
   }
 
-  const origPushState = history.pushState;
-  history.pushState = function () {
+  const origPushState = pageWin.history.pushState;
+  pageWin.history.pushState = function () {
     const res = origPushState.apply(this, arguments);
     scheduleMount();
     return res;
   };
-  const origReplaceState = history.replaceState;
-  history.replaceState = function () {
+  const origReplaceState = pageWin.history.replaceState;
+  pageWin.history.replaceState = function () {
     const res = origReplaceState.apply(this, arguments);
     scheduleMount();
     return res;
@@ -1662,7 +1974,7 @@
     scheduleMount();
   }
 
-  window.addEventListener('popstate', scheduleMount);
+  pageWin.addEventListener('popstate', scheduleMount);
   document.addEventListener('DOMContentLoaded', scheduleMount);
   startObserver();
 })();
