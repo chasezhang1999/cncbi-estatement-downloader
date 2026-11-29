@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信银香港电子结单批量下载
 // @namespace    chase.cncbi-estatement-downloader
-// @version      0.3.1
+// @version      0.3.2
 // @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页一键下载全部账户最新、以往结单页按年份全量下载、登录后自动直达结单页，并在登录页解除右键/粘贴限制及修正 Bitwarden 自动填充属性。
 // @license      MIT
 // @match        https://ibanking.cncbinternational.com/ibanking/*
@@ -69,9 +69,17 @@
   }
 
   function extractHistoryAccountTitle(headingText) {
-    const text = cleanText(headingText);
+    const firstLine = String(headingText || '').split(/[\r\n]+/)[0];
+    const text = cleanText(firstLine);
     const m = text.match(/(?:以往结单|以往結單|Past Statements?)\s*[:：]\s*(.+)$/i);
-    return m ? sanitizeFilenamePart(m[1], 90) : '';
+    if (!m) return '';
+    const cleaned = m[1].split(/(?:选择时段|選擇時段|Select Period|批量下载|下载全部)/i)[0];
+    return sanitizeFilenamePart(cleaned, 90);
+  }
+
+  function listMatchesYear(items, targetYear) {
+    if (!targetYear || !items || items.length === 0) return true;
+    return items.some((it) => String(it.dateStr || '').startsWith(targetYear));
   }
 
   function detectTableSchema(headerTexts) {
@@ -209,6 +217,7 @@
       extractPeriodYear,
       selectOptimalPeriodLabels,
       formatYearsSummary,
+      listMatchesYear,
       classifyLoginInputs,
     };
     return;
@@ -695,10 +704,29 @@
   }
 
   function getHistoryAccountName() {
-    const heading = [...document.querySelectorAll('h1, h2, h3, h4, p, div, span')].find(
-      (el) => el.offsetParent !== null && el.children.length <= 2 && /(?:以往结单|以往結單|Past Statements?)\s*[:：]/i.test(el.textContent)
-    );
-    const parsed = heading ? extractHistoryAccountTitle(heading.textContent) : '';
+    const headingRe = /(?:以往结单|以往結單|Past Statements?)\s*[:：]/i;
+    const candidates = [...document.querySelectorAll('h1, h2, h3, h4, p, div, span')].filter((el) => {
+      if (el.offsetParent === null) return false;
+      if (el.closest(`#${BAR_ID}, .im-dropdown-field, table, aside, nav`)) return false;
+      if (el.querySelector(`#${BAR_ID}, .im-dropdown-field, table`)) return false;
+      const text = cleanText(el.textContent);
+      return text.length > 0 && text.length < 120 && headingRe.test(text);
+    });
+
+    // Pick the deepest (innermost) matching heading node so sibling dropdown/toolbar text is never included.
+    let best = null;
+    let bestScore = -1;
+    for (const el of candidates) {
+      let depth = 0;
+      for (let p = el.parentElement; p; p = p.parentElement) depth++;
+      const score = (el.children.length === 0 ? 1000 : 0) + depth;
+      if (score > bestScore) {
+        best = el;
+        bestScore = score;
+      }
+    }
+
+    const parsed = best ? extractHistoryAccountTitle(best.textContent) : '';
     if (parsed && runtime.lastClickedAccountLabel && runtime.lastClickedAccountLabel.includes(parsed)) {
       return runtime.lastClickedAccountLabel;
     }

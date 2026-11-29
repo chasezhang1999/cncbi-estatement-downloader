@@ -12,6 +12,7 @@ const {
   extractPeriodYear,
   selectOptimalPeriodLabels,
   formatYearsSummary,
+  listMatchesYear,
   classifyLoginInputs,
 } = require('./cncbi-estatement-downloader.user.js');
 
@@ -23,11 +24,18 @@ test('parseDateLabel handles DD/MM/YYYY and Chinese dates', () => {
   assert.equal(parseDateLabel('2026年10月31日'), '2026-10-31');
 });
 
-test('extractHistoryAccountTitle parses past statements heading across locales', () => {
+test('extractHistoryAccountTitle parses past statements heading across locales and strips trailing clutter', () => {
   assert.equal(extractHistoryAccountTitle('以往结单: 综合月结单'), '综合月结单');
+  assert.equal(extractHistoryAccountTitle('以往结单: 综合月结单选择时段最近三个月20262025'), '综合月结单');
   assert.equal(extractHistoryAccountTitle('以往結單：大灣區雙幣信用卡'), '大灣區雙幣信用卡');
   assert.equal(extractHistoryAccountTitle('Past Statements: Consolidated Statement'), 'Consolidated Statement');
   assert.equal(extractHistoryAccountTitle('个人账户'), '');
+});
+
+test('listMatchesYear guards against stale rows after switching year', () => {
+  assert.equal(listMatchesYear([{ dateStr: '2025-12-31' }], '2025'), true);
+  assert.equal(listMatchesYear([{ dateStr: '2026-10-31' }], '2025'), false);
+  assert.equal(listMatchesYear([], '2024'), true);
 });
 
 test('detectTableSchema distinguishes overview table vs history table', () => {
