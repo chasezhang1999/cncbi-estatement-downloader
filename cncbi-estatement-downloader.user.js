@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信银香港电子结单批量下载
 // @namespace    chase.cncbi-estatement-downloader
-// @version      0.3.2
+// @version      0.3.3
 // @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页一键下载全部账户最新、以往结单页按年份全量下载、登录后自动直达结单页，并在登录页解除右键/粘贴限制及修正 Bitwarden 自动填充属性。
 // @license      MIT
 // @match        https://ibanking.cncbinternational.com/ibanking/*
@@ -811,51 +811,41 @@
   // ---------------------------------------------------------------------------
   // Period dropdown automation (View 2: 选择时段)
   // ---------------------------------------------------------------------------
-  const PERIOD_TEXT_RE = /^(最近.+|过去.+|過去.+|Last\s+.+|\d+\s*(个月|個月|months?)|20\d{2}\s*年?.*|全部)$/i;
+  function findImDropdownField() {
+    const fields = [...document.querySelectorAll('.im-dropdown-field')].filter(
+      (el) => el.offsetParent !== null && !el.closest('aside, nav')
+    );
+    return fields.find((f) => /选择时段|選擇時段|Select Period|Period/i.test(f.querySelector('.im-dropdown-field-header')?.textContent || ''))
+      || fields[0]
+      || null;
+  }
 
   function findPeriodDropdownTrigger() {
-    // 1) Native <select>
+    const imField = findImDropdownField();
+    if (imField) {
+      const btn = imField.querySelector('.container .input[role="button"], .container .input, .container');
+      return { kind: 'im-dropdown', field: imField, el: btn || imField };
+    }
+
     const nativeSel = [...document.querySelectorAll('select')].find(
       (s) => s.offsetParent !== null && !s.closest('aside, nav')
     );
     if (nativeSel) return { kind: 'select', el: nativeSel };
 
-    // 2) Custom input/select near "选择时段" / "選擇時段" / "Select Period"
-    const labelEl = [...document.querySelectorAll('*')].find(
-      (el) => el.offsetParent !== null && el.children.length <= 2 && /^(选择时段|選擇時段|Select Period|Period)$/i.test(cleanText(el.textContent))
-    );
-    if (labelEl) {
-      const container = labelEl.parentElement;
-      const target = container?.querySelector('input, [role="combobox"], [role="button"], [class*="select" i], [class*="dropdown" i]')
-        || labelEl.nextElementSibling;
-      if (target && target.offsetParent !== null) {
-        return { kind: 'custom', el: target };
-      }
-    }
-
-    // 3) Fallback: any visible readonly input or select trigger containing period text
-    const input = [...document.querySelectorAll('input')].find(
-      (i) => i.offsetParent !== null && !i.closest('aside, nav') && PERIOD_TEXT_RE.test(cleanText(i.value))
-    );
-    if (input) return { kind: 'custom', el: input };
-
-    const trigger = [...document.querySelectorAll('[role="combobox"], [class*="im-select" i]')].find(
-      (el) => el.offsetParent !== null && !el.closest('aside, nav') && PERIOD_TEXT_RE.test(cleanText(el.textContent))
-    );
-    return trigger ? { kind: 'custom', el: trigger } : null;
+    return null;
   }
 
   function getCurrentPeriodText(trigger) {
     if (!trigger) return '';
+    if (trigger.kind === 'im-dropdown') {
+      const txtEl = trigger.field.querySelector('.container .input .text');
+      const inputBtn = trigger.field.querySelector('.container .input');
+      return cleanText(txtEl?.textContent || inputBtn?.getAttribute('aria-label') || '');
+    }
     if (trigger.kind === 'select') {
       return cleanText(trigger.el.selectedOptions?.[0]?.text || '');
     }
-    if (trigger.el.tagName === 'INPUT') {
-      return cleanText(trigger.el.value);
-    }
-    const innerInput = trigger.el.querySelector('input');
-    if (innerInput && innerInput.value) return cleanText(innerInput.value);
-    return cleanText(trigger.el.textContent);
+    return cleanText(trigger.el?.textContent || '');
   }
 
   function getVisiblePeriodOptions(triggerEl = null) {
