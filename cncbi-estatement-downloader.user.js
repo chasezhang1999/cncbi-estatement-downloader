@@ -1,0 +1,1179 @@
+// ==UserScript==
+// @name         信银香港电子结单批量下载
+// @namespace    chase.cncbi-estatement-downloader
+// @version      0.1.0
+// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，拦截预览弹窗直接落盘，支持首页一键下载全部账户最新结单、以往结单页勾选批量下载与跨时段全量下载。
+// @license      MIT
+// @match        https://ibanking.cncbinternational.com/ibanking/*
+// @run-at       document-idle
+// @grant        none
+// @homepageURL  https://github.com/chasezhang1999/cncbi-estatement-downloader
+// @supportURL   https://github.com/chasezhang1999/cncbi-estatement-downloader/issues
+// @updateURL    https://raw.githubusercontent.com/chasezhang1999/cncbi-estatement-downloader/main/cncbi-estatement-downloader.user.js
+// @downloadURL  https://raw.githubusercontent.com/chasezhang1999/cncbi-estatement-downloader/main/cncbi-estatement-downloader.user.js
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const DOWNLOAD_DELAY_MS = 1200;
+  const CAPTURE_TIMEOUT_MS = 15000;
+  const LIST_LOAD_TIMEOUT_MS = 10000;
+  const REVOKE_DELAY_MS = 15000;
+  const MAX_CONSECUTIVE_ERRORS = 2;
+  const STYLE_ID = 'cncbi-dl-style';
+  const BAR_ID = 'cncbi-dl-bar';
+
+  function cleanText(text) {
+    return String(text || '')
+      .replace(/[\u00a0\s]+/g, ' ')
+      .trim();
+  }
+
+  function sanitizeFilenamePart(text, maxLen = 100) {
+    return cleanText(text)
+      .replace(/[\\/:*?"<>|]+/g, '-')
+      .replace(/\s+/g, ' ')
+      .replace(/^[.\s-]+|[.\s-]+$/g, '')
+      .slice(0, maxLen)
+      .trim();
+  }
+
+  function parseDateLabel(rawDate) {
+    const text = cleanText(rawDate);
+    if (!text) return '';
+
+    // DD/MM/YYYY or DD-MM-YYYY (CNCBI default: 31/10/2026)
+    let m = text.match(/(\d{1,2})[\/.\-](\d{1,2})[\/.\-](20\d{2})/);
+    if (m) {
+      return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+    }
+
+    // YYYY/MM/DD or YYYY-MM-DD
+    m = text.match(/(20\d{2})[\/.\-](\d{1,2})[\/.\-](\d{1,2})/);
+    if (m) {
+      return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    }
+
+    // 2026年10月31日
+    m = text.match(/(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*[日號号]?/);
+    if (m) {
+      return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    }
+
+    return sanitizeFilenamePart(text, 30);
+  }
+
+  function extractHistoryAccountTitle(headingText) {
+    const text = cleanText(headingText);
+    const m = text.match(/(?:以往结单|以往結單|Past Statements?)\s*[:：]\s*(.+)$/i);
+    return m ? sanitizeFilenamePart(m[1], 90) : '';
+  }
+
+  function detectTableSchema(headerTexts) {
+    const cols = (headerTexts || []).map((t) => cleanText(t));
+    const idxCategory = cols.findIndex((c) => /结单类别|結單類別|Statement Type|Account/i.test(c));
+    const idxDate = cols.findIndex((c) => /结单日期|結單日期|通知书日期|通知書日期|Date/i.test(c));
+    const idxLatest = cols.findIndex((c) => /最新结单|最新結單|Latest/i.test(c));
+    const idxPast = cols.findIndex((c) => /以往结单|以往結單|Past/i.test(c));
+    const idxStatement = cols.findIndex((c) => /电子结单|電子結單|e-?Statement|电子通知书|電子通知書|e-?Advice/i.test(c));
+
+    if (idxCategory >= 0 && idxLatest >= 0) {
+      return {
+        mode: 'overview',
+        categoryCol: idxCategory,
+        dateCol: idxDate >= 0 ? idxDate : 1,
+        actionCol: idxLatest,
+        pastCol: idxPast,
+      };
+    }
+
+    if (idxDate >= 0 && (idxStatement >= 0 || idxLatest >= 0)) {
+      return {
+        mode: 'history',
+        categoryCol: idxCategory,
+        dateCol: idxDate,
+        actionCol: idxStatement >= 0 ? idxStatement : idxLatest,
+        pastCol: -1,
+      };
+    }
+
+    return null;
+  }
+
+  function isStatementUrl(url) {
+    if (!url) return false;
+    return /GetStatement\.aspx|\/eStatement\/|statement.*\.pdf/i.test(String(url));
+  }
+
+  function createFilenameAllocator(sharedCounts = new Map()) {
+    return (prefix, dateStr) => {
+      const safePrefix = sanitizeFilenamePart(prefix, 95) || 'CNCBI_eStatement';
+      const safeDate = sanitizeFilenamePart(dateStr, 24) || 'statement';
+      const base = `${safePrefix}_${safeDate}`;
+      const count = (sharedCounts.get(base) || 0) + 1;
+      sharedCounts.set(base, count);
+      return count === 1 ? `${base}.pdf` : `${base}_${count}.pdf`;
+    };
+  }
+
+  function isPdfBuffer(buffer) {
+    if (!buffer || buffer.byteLength < 5) return false;
+    const limit = Math.min(buffer.byteLength, 2048);
+    const bytes = new Uint8Array(buffer, 0, limit);
+    for (let i = 0; i <= bytes.length - 5; i++) {
+      if (
+        bytes[i] === 0x25 &&     // %
+        bytes[i + 1] === 0x50 && // P
+        bytes[i + 2] === 0x44 && // D
+        bytes[i + 3] === 0x46 && // F
+        bytes[i + 4] === 0x2d    // -
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Export pure helpers for Node.js unit tests without affecting browser runtime.
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      cleanText,
+      sanitizeFilenamePart,
+      parseDateLabel,
+      extractHistoryAccountTitle,
+      detectTableSchema,
+      isStatementUrl,
+      createFilenameAllocator,
+      isPdfBuffer,
+    };
+    return;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Runtime hooks: capture GetStatement.aspx from window.open ONLY while a
+  // batch download is running, and passively track statement list XHR reloads.
+  // ---------------------------------------------------------------------------
+  const runtime = {
+    origWindowOpen: window.open.bind(window),
+    origAnchorClick: HTMLAnchorElement.prototype.click,
+    listSeq: 0,
+    listWaiters: new Set(),
+    activeCapture: null,
+    lastClickedAccountLabel: '',
+  };
+
+  function installRuntimeHooks() {
+    if (window.__cncbiDlHooksInstalled) return;
+    window.__cncbiDlHooksInstalled = true;
+
+    const origXhrOpen = XMLHttpRequest.prototype.open;
+    const origXhrSend = XMLHttpRequest.prototype.send;
+
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__cncbiDlUrl = String(url || '');
+      return origXhrOpen.apply(this, arguments);
+    };
+
+    XMLHttpRequest.prototype.send = function () {
+      const url = this.__cncbiDlUrl || '';
+      if (/\/statement\//i.test(url)) {
+        if (/statementUrl/i.test(url)) {
+          this.addEventListener('load', () => {
+            if (runtime.activeCapture && (this.status < 200 || this.status >= 300)) {
+              runtime.activeCapture.reject(new Error(`接口异常 (HTTP ${this.status})`));
+            }
+          }, { once: true });
+          this.addEventListener('error', () => {
+            if (runtime.activeCapture) {
+              runtime.activeCapture.reject(new Error('获取结单链接失败'));
+            }
+          }, { once: true });
+        } else {
+          const notify = () => {
+            runtime.listSeq += 1;
+            for (const fn of [...runtime.listWaiters]) {
+              fn(runtime.listSeq);
+            }
+          };
+          this.addEventListener('load', notify, { once: true });
+          this.addEventListener('error', notify, { once: true });
+        }
+      }
+      return origXhrSend.apply(this, arguments);
+    };
+
+    window.open = function (url) {
+      if (runtime.activeCapture && isStatementUrl(url)) {
+        runtime.activeCapture.resolve(String(url));
+        return { closed: true, focus() {}, close() {} };
+      }
+      return runtime.origWindowOpen.apply(window, arguments);
+    };
+  }
+
+  function sleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      function onAbort() {
+        clearTimeout(timer);
+        reject(new DOMException('Aborted', 'AbortError'));
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function waitForListXhr(prevSeq, timeoutMs, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      if (runtime.listSeq > prevSeq) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const cleanup = () => {
+        settled = true;
+        clearTimeout(timer);
+        runtime.listWaiters.delete(onList);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onList = (seq) => {
+        if (!settled && seq > prevSeq) {
+          cleanup();
+          resolve(true);
+        }
+      };
+      const onAbort = () => {
+        if (!settled) {
+          cleanup();
+          reject(new DOMException('Aborted', 'AbortError'));
+        }
+      };
+      const timer = setTimeout(() => {
+        if (!settled) {
+          cleanup();
+          resolve(false);
+        }
+      }, timeoutMs);
+      runtime.listWaiters.add(onList);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  async function waitForCondition(predicate, timeoutMs, signal, pollMs = 80) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const val = predicate();
+      if (val) return val;
+      await sleep(pollMs, signal);
+    }
+    return null;
+  }
+
+  function triggerBlobDownload(buffer, filename) {
+    const blob = new Blob([buffer], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    runtime.origAnchorClick.call(a);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), REVOKE_DELAY_MS);
+  }
+
+  function captureStatementUrlByClick(actionEl, signal) {
+    if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        if (runtime.activeCapture === capture) {
+          runtime.activeCapture = null;
+        }
+        if (err) reject(err);
+        else resolve(val);
+      };
+
+      const capture = {
+        resolve: (u) => finish(null, u),
+        reject: (e) => finish(e),
+      };
+      const onAbort = () => finish(new DOMException('Aborted', 'AbortError'));
+      const timer = setTimeout(() => finish(new Error('未捕获到结单链接')), CAPTURE_TIMEOUT_MS);
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      runtime.activeCapture = capture;
+
+      try {
+        actionEl.click();
+      } catch (err) {
+        finish(err);
+      }
+    });
+  }
+
+  async function downloadItemPdf(item, filename, signal) {
+    const pdfUrl = await captureStatementUrlByClick(item.actionEl, signal);
+
+    const res = await fetch(pdfUrl, {
+      method: 'GET',
+      credentials: 'include',
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const buffer = await res.arrayBuffer();
+    if (!isPdfBuffer(buffer)) {
+      const preview = new TextDecoder('utf-8', { fatal: false })
+        .decode(buffer.slice(0, 400))
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const hint = /登[入錄]|session|timeout|超[時时]|逾[時时]/i.test(preview)
+        ? '会话可能已超时'
+        : '返回的不是 PDF';
+      throw new Error(hint);
+    }
+
+    triggerBlobDownload(buffer, filename);
+  }
+
+  function injectStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+      #${BAR_ID} {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin: 8px 0 12px;
+        padding: 7px 10px;
+        background: #faf8f6;
+        border: 1px solid #e6ddd7;
+        border-radius: 6px;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+        font-size: 12px;
+        color: #2c2c2c;
+        line-height: 1.4;
+      }
+      #${BAR_ID} .cncbi-dl-btn {
+        appearance: none;
+        border: 1px solid #e35205;
+        background: #e35205;
+        color: #fff;
+        font-size: 12px;
+        font-weight: 500;
+        padding: 4px 10px;
+        border-radius: 4px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #${BAR_ID} .cncbi-dl-btn:hover:not(:disabled) {
+        background: #c84603;
+        border-color: #c84603;
+      }
+      #${BAR_ID} .cncbi-dl-btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      #${BAR_ID} .cncbi-dl-link {
+        appearance: none;
+        border: 1px solid #d5ccc6;
+        background: #fff;
+        color: #333;
+        font-size: 12px;
+        padding: 4px 8px;
+        border-radius: 4px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #${BAR_ID} .cncbi-dl-link:hover:not(:disabled) {
+        background: #f3ede9;
+      }
+      #${BAR_ID} .cncbi-dl-link:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      #${BAR_ID} .cncbi-dl-btn.is-stop,
+      #${BAR_ID} .cncbi-dl-link.is-stop {
+        background: #4b4b4b;
+        border-color: #4b4b4b;
+        color: #fff;
+        font-weight: 500;
+      }
+      #${BAR_ID} .cncbi-dl-btn.is-stop:hover,
+      #${BAR_ID} .cncbi-dl-link.is-stop:hover {
+        background: #333;
+        border-color: #333;
+      }
+      #${BAR_ID} .cncbi-dl-sep {
+        width: 1px;
+        height: 14px;
+        background: #dfd7d1;
+      }
+      #${BAR_ID} .cncbi-dl-status {
+        margin-left: auto;
+        color: #555;
+        font-variant-numeric: tabular-nums;
+      }
+      #${BAR_ID} .cncbi-dl-status.is-error { color: #b42318; }
+      #${BAR_ID} .cncbi-dl-status.is-done { color: #157347; }
+      .cncbi-dl-cb {
+        vertical-align: middle;
+        width: 14px;
+        height: 14px;
+        margin: 0 8px 0 0;
+        cursor: pointer;
+        accent-color: #e35205;
+      }
+      .cncbi-dl-tag {
+        display: inline-block;
+        margin-left: 8px;
+        font-size: 11px;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", Arial, sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      .cncbi-dl-tag.is-loading { color: #666; }
+      .cncbi-dl-tag.is-ok { color: #157347; }
+      .cncbi-dl-tag.is-err { color: #b42318; }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function isOnEstatementPage() {
+    return (
+      location.pathname.includes('/estatement') ||
+      Boolean(document.querySelector('tr.im-table2-row'))
+    );
+  }
+
+  function findActiveStatementTable() {
+    const tables = [...document.querySelectorAll('table')].filter((t) => t.offsetParent !== null);
+    for (const table of tables) {
+      const rows = [...table.querySelectorAll('tr.im-table2-row')];
+      if (rows.length === 0) continue;
+      const headerRow = rows.find((r) => !r.classList.contains('table-row-hover')) || rows[0];
+      const headerTexts = [...headerRow.cells].map((td) => cleanText(td.textContent));
+      const schema = detectTableSchema(headerTexts);
+      if (schema) {
+        return { table, schema };
+      }
+    }
+    return null;
+  }
+
+  function getHistoryAccountName() {
+    const heading = [...document.querySelectorAll('h1, h2, h3, h4, p, div, span')].find(
+      (el) => el.offsetParent !== null && el.children.length <= 2 && /(?:以往结单|以往結單|Past Statements?)\s*[:：]/i.test(el.textContent)
+    );
+    const parsed = heading ? extractHistoryAccountTitle(heading.textContent) : '';
+    if (parsed && runtime.lastClickedAccountLabel && runtime.lastClickedAccountLabel.includes(parsed)) {
+      return runtime.lastClickedAccountLabel;
+    }
+    return parsed || runtime.lastClickedAccountLabel || 'CNCBI_eStatement';
+  }
+
+  function findViewClickable(cell) {
+    if (!cell) return null;
+    const candidates = [...cell.querySelectorAll('a, button, [role="button"], [role="link"], span')];
+    const exact = candidates.find((el) => /^(查阅|查閱|View)$/i.test(cleanText(el.textContent)));
+    if (exact) return exact;
+    if (/^(查阅|查閱|View)$/i.test(cleanText(cell.textContent))) {
+      return cell.firstElementChild || cell;
+    }
+    return null;
+  }
+
+  function readTableItems(found) {
+    if (!found) return { mode: null, items: [] };
+    const { table, schema } = found;
+    const dataRows = [...table.querySelectorAll('tr.im-table2-row.table-row-hover')].filter(
+      (r) => r.offsetParent !== null
+    );
+    const historyPrefix = schema.mode === 'history' ? getHistoryAccountName() : '';
+    const items = [];
+
+    for (const tr of dataRows) {
+      const cells = [...tr.cells];
+      const actionCell = cells[schema.actionCol];
+      const actionEl = findViewClickable(actionCell);
+      if (!actionEl) continue;
+
+      const dateCell = cells[schema.dateCol];
+      const firstCell = cells[0];
+      const rawDate = cleanText(dateCell?.textContent || '');
+      const dateStr = parseDateLabel(rawDate) || 'statement';
+
+      let prefix = historyPrefix;
+      if (schema.mode === 'overview') {
+        const catCell = cells[schema.categoryCol];
+        const cloned = catCell ? catCell.cloneNode(true) : null;
+        if (cloned) {
+          cloned.querySelectorAll('.cncbi-dl-cb, .cncbi-dl-tag').forEach((n) => n.remove());
+          prefix = sanitizeFilenamePart(cloned.textContent, 95) || 'CNCBI_eStatement';
+        }
+        // Track which account user opens into "以往结单" so history filenames keep the full card/account number.
+        const pastCell = schema.pastCol >= 0 ? cells[schema.pastCol] : null;
+        const pastEl = findViewClickable(pastCell);
+        if (pastEl && !pastEl.dataset.cncbiTrackBound) {
+          pastEl.dataset.cncbiTrackBound = '1';
+          const capturedPrefix = prefix;
+          pastEl.addEventListener('click', () => {
+            runtime.lastClickedAccountLabel = capturedPrefix;
+          });
+        }
+      }
+
+      items.push({
+        mode: schema.mode,
+        tr,
+        anchorCell: firstCell,
+        actionEl,
+        prefix,
+        dateStr,
+        dedupeKey: `${prefix}|${dateStr}`,
+        checkbox: firstCell?.querySelector(':scope > .cncbi-dl-cb') || null,
+        statusEl: firstCell?.querySelector(':scope > .cncbi-dl-tag') || null,
+      });
+    }
+
+    return { mode: schema.mode, items };
+  }
+
+  function setRowStatus(item, state, text, title = '') {
+    const tag = item?.anchorCell?.querySelector(':scope > .cncbi-dl-tag');
+    if (!tag) return;
+    tag.className = 'cncbi-dl-tag' + (state ? ` is-${state}` : '');
+    tag.textContent = text;
+    tag.title = title;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Period dropdown automation (View 2: 选择时段)
+  // ---------------------------------------------------------------------------
+  const PERIOD_TEXT_RE = /^(最近.+|过去.+|過去.+|Last\s+.+|\d+\s*(个月|個月|months?)|20\d{2}\s*年?.*|全部)$/i;
+
+  function findPeriodDropdownTrigger() {
+    // 1) Native <select>
+    const nativeSel = [...document.querySelectorAll('select')].find(
+      (s) => s.offsetParent !== null && !s.closest('aside, nav')
+    );
+    if (nativeSel) return { kind: 'select', el: nativeSel };
+
+    // 2) Custom input/select near "选择时段" / "選擇時段" / "Select Period"
+    const labelEl = [...document.querySelectorAll('*')].find(
+      (el) => el.offsetParent !== null && el.children.length <= 2 && /^(选择时段|選擇時段|Select Period|Period)$/i.test(cleanText(el.textContent))
+    );
+    if (labelEl) {
+      const container = labelEl.parentElement;
+      const target = container?.querySelector('input, [role="combobox"], [role="button"], [class*="select" i], [class*="dropdown" i]')
+        || labelEl.nextElementSibling;
+      if (target && target.offsetParent !== null) {
+        return { kind: 'custom', el: target };
+      }
+    }
+
+    // 3) Fallback: any visible readonly input or select trigger containing period text
+    const input = [...document.querySelectorAll('input')].find(
+      (i) => i.offsetParent !== null && !i.closest('aside, nav') && PERIOD_TEXT_RE.test(cleanText(i.value))
+    );
+    if (input) return { kind: 'custom', el: input };
+
+    const trigger = [...document.querySelectorAll('[role="combobox"], [class*="im-select" i]')].find(
+      (el) => el.offsetParent !== null && !el.closest('aside, nav') && PERIOD_TEXT_RE.test(cleanText(el.textContent))
+    );
+    return trigger ? { kind: 'custom', el: trigger } : null;
+  }
+
+  function getCurrentPeriodText(trigger) {
+    if (!trigger) return '';
+    if (trigger.kind === 'select') {
+      return cleanText(trigger.el.selectedOptions?.[0]?.text || '');
+    }
+    if (trigger.el.tagName === 'INPUT') {
+      return cleanText(trigger.el.value);
+    }
+    const innerInput = trigger.el.querySelector('input');
+    if (innerInput && innerInput.value) return cleanText(innerInput.value);
+    return cleanText(trigger.el.textContent);
+  }
+
+  function getVisiblePeriodOptions() {
+    const selectors = [
+      '[role="option"]',
+      '[role="listbox"] li',
+      '[class*="im-select" i] li',
+      '[class*="im-option" i]',
+      '[class*="select-dropdown" i] li',
+      '[class*="dropdown" i] li',
+      '[class*="option" i]',
+    ].join(', ');
+
+    const seen = new Set();
+    const results = [];
+    for (const el of document.querySelectorAll(selectors)) {
+      if (el.offsetParent === null) continue;
+      if (el.closest('aside, nav, header, footer, table')) continue;
+      if (el.children.length > 3) continue;
+      const text = cleanText(el.textContent);
+      if (!text || text.length > 40 || !PERIOD_TEXT_RE.test(text)) continue;
+      if (seen.has(text)) continue;
+      seen.add(text);
+      results.push({ el, text });
+    }
+    return results;
+  }
+
+  async function readAllPeriodLabels(trigger, signal) {
+    if (!trigger) return [];
+    if (trigger.kind === 'select') {
+      return [...trigger.el.options]
+        .filter((o) => !o.disabled && cleanText(o.text))
+        .map((o) => cleanText(o.text));
+    }
+
+    let opts = getVisiblePeriodOptions();
+    if (opts.length === 0) {
+      trigger.el.click();
+      opts = await waitForCondition(() => {
+        const found = getVisiblePeriodOptions();
+        return found.length > 0 ? found : null;
+      }, 2200, signal);
+    }
+    return (opts || []).map((o) => o.text);
+  }
+
+  async function selectPeriodByLabel(trigger, label, signal) {
+    if (!trigger) return false;
+    if (getCurrentPeriodText(trigger) === label) return true;
+
+    const prevSeq = runtime.listSeq;
+    if (trigger.kind === 'select') {
+      const opt = [...trigger.el.options].find((o) => cleanText(o.text) === label);
+      if (!opt) return false;
+      trigger.el.value = opt.value;
+      trigger.el.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      let opts = getVisiblePeriodOptions();
+      if (opts.length === 0) {
+        trigger.el.click();
+        opts = await waitForCondition(() => {
+          const found = getVisiblePeriodOptions();
+          return found.length > 0 ? found : null;
+        }, 2200, signal);
+      }
+      const target = (opts || []).find((o) => o.text === label);
+      if (!target) return false;
+      target.el.click();
+    }
+
+    await waitForListXhr(prevSeq, LIST_LOAD_TIMEOUT_MS, signal);
+    await sleep(400, signal);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Toolbar & UI controller
+  // ---------------------------------------------------------------------------
+  let activeTask = null; // 'selected' | 'allPeriods' | 'latest' | null
+  let abortController = null;
+  let ui = null;
+
+  function buildToolbar() {
+    injectStyles();
+    const bar = document.createElement('div');
+    bar.id = BAR_ID;
+
+    const btnSelected = document.createElement('button');
+    btnSelected.type = 'button';
+    btnSelected.className = 'cncbi-dl-btn';
+
+    const btnAllPeriods = document.createElement('button');
+    btnAllPeriods.type = 'button';
+    btnAllPeriods.className = 'cncbi-dl-link';
+    btnAllPeriods.textContent = '下载全部时段';
+    btnAllPeriods.title = '自动遍历「选择时段」里的全部选项并按日期去重下载';
+
+    const btnLatest = document.createElement('button');
+    btnLatest.type = 'button';
+    btnLatest.className = 'cncbi-dl-link';
+
+    const sep = document.createElement('span');
+    sep.className = 'cncbi-dl-sep';
+
+    const btnAll = document.createElement('button');
+    btnAll.type = 'button';
+    btnAll.className = 'cncbi-dl-link';
+    btnAll.textContent = '全选';
+
+    const btnNone = document.createElement('button');
+    btnNone.type = 'button';
+    btnNone.className = 'cncbi-dl-link';
+    btnNone.textContent = '清空';
+
+    const btnRetry = document.createElement('button');
+    btnRetry.type = 'button';
+    btnRetry.className = 'cncbi-dl-link';
+    btnRetry.textContent = '仅选失败项';
+    btnRetry.style.display = 'none';
+
+    const statusText = document.createElement('span');
+    statusText.className = 'cncbi-dl-status';
+
+    bar.append(
+      btnSelected,
+      btnAllPeriods,
+      btnLatest,
+      sep,
+      btnAll,
+      btnNone,
+      btnRetry,
+      statusText
+    );
+
+    const actionButtons = [
+      { key: 'selected', el: btnSelected },
+      { key: 'allPeriods', el: btnAllPeriods },
+      { key: 'latest', el: btnLatest },
+    ];
+
+    ui = {
+      bar,
+      btnSelected,
+      btnAllPeriods,
+      btnLatest,
+      btnAll,
+      btnNone,
+      btnRetry,
+      statusText,
+      actionButtons,
+    };
+
+    btnAll.addEventListener('click', () => {
+      const { items } = readTableItems(findActiveStatementTable());
+      for (const it of items) {
+        if (it.checkbox) it.checkbox.checked = true;
+      }
+      syncUI();
+    });
+
+    btnNone.addEventListener('click', () => {
+      const { items } = readTableItems(findActiveStatementTable());
+      for (const it of items) {
+        if (it.checkbox) it.checkbox.checked = false;
+      }
+      syncUI();
+    });
+
+    btnRetry.addEventListener('click', () => {
+      const { items } = readTableItems(findActiveStatementTable());
+      for (const it of items) {
+        if (it.checkbox) it.checkbox.checked = it.tr.dataset.cncbiDlFailed === '1';
+      }
+      syncUI();
+    });
+
+    btnSelected.addEventListener('click', handleDownloadSelected);
+    btnAllPeriods.addEventListener('click', handleDownloadAllPeriods);
+    btnLatest.addEventListener('click', handleDownloadLatest);
+
+    return ui;
+  }
+
+  function decorateRows(found) {
+    const { items } = readTableItems(found);
+    const alloc = createFilenameAllocator();
+
+    for (const it of items) {
+      const filename = alloc(it.prefix, it.dateStr);
+      it.tr.dataset.cncbiDlFilename = filename;
+
+      if (!it.checkbox && it.anchorCell) {
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = true;
+        cb.className = 'cncbi-dl-cb';
+        cb.title = filename;
+        cb.addEventListener('click', (e) => e.stopPropagation());
+        cb.addEventListener('change', syncUI);
+        it.anchorCell.prepend(cb);
+      } else if (it.checkbox) {
+        it.checkbox.title = filename;
+      }
+
+      if (!it.statusEl && it.anchorCell) {
+        const tag = document.createElement('span');
+        tag.className = 'cncbi-dl-tag';
+        it.anchorCell.append(tag);
+      }
+    }
+  }
+
+  function syncUI() {
+    if (!ui) return;
+    const running = activeTask !== null;
+    const found = findActiveStatementTable();
+    const { mode, items } = readTableItems(found);
+    const selectedCount = items.filter((it) => it.checkbox?.checked).length;
+    const failedCount = items.filter((it) => it.tr.dataset.cncbiDlFailed === '1').length;
+    const hasPeriodPicker = mode === 'history' && Boolean(findPeriodDropdownTrigger());
+
+    if (mode === 'overview') {
+      ui.btnSelected.textContent = activeTask === 'selected' ? '停止' : `下载全部账户最新 (${selectedCount})`;
+      ui.btnAllPeriods.style.display = 'none';
+      ui.btnLatest.style.display = 'none';
+    } else {
+      ui.btnSelected.textContent = activeTask === 'selected' ? '停止' : `批量下载 (${selectedCount})`;
+      ui.btnAllPeriods.textContent = activeTask === 'allPeriods' ? '停止' : '下载全部时段';
+      ui.btnAllPeriods.style.display = (activeTask === 'allPeriods' || hasPeriodPicker) ? '' : 'none';
+      const latestLabel = items.length > 0 ? `下载最新 (${items[0].dateStr})` : '下载最新';
+      ui.btnLatest.textContent = activeTask === 'latest' ? '停止' : latestLabel;
+      ui.btnLatest.style.display = '';
+    }
+
+    for (const { key, el } of ui.actionButtons) {
+      const isCurrent = activeTask === key;
+      el.classList.toggle('is-stop', isCurrent);
+      if (running) {
+        el.disabled = !isCurrent;
+      } else {
+        if (key === 'selected') el.disabled = selectedCount === 0;
+        else if (key === 'latest') el.disabled = items.length === 0;
+        else el.disabled = false;
+      }
+    }
+
+    ui.btnAll.disabled = running || items.length === 0;
+    ui.btnNone.disabled = running || items.length === 0;
+    ui.btnRetry.disabled = running;
+    ui.btnRetry.style.display = failedCount > 0 ? '' : 'none';
+
+    for (const it of items) {
+      if (it.checkbox) it.checkbox.disabled = running;
+    }
+  }
+
+  function mountIfNeeded() {
+    if (!isOnEstatementPage()) {
+      if (ui && ui.bar.isConnected && !activeTask) {
+        ui.bar.remove();
+      }
+      return;
+    }
+
+    const found = findActiveStatementTable();
+    if (!found || !found.table.parentElement) return;
+
+    if (!ui) buildToolbar();
+
+    if (!ui.bar.isConnected || ui.bar.nextElementSibling !== found.table) {
+      if (!activeTask || !ui.bar.isConnected) {
+        found.table.before(ui.bar);
+      }
+    }
+
+    if (!activeTask) {
+      decorateRows(found);
+    }
+    syncUI();
+  }
+
+  async function runTask(taskKey, executor) {
+    if (activeTask === taskKey) {
+      abortController?.abort();
+      return;
+    }
+    if (activeTask !== null) return;
+
+    activeTask = taskKey;
+    abortController = new AbortController();
+    const { signal } = abortController;
+    ui.statusText.className = 'cncbi-dl-status';
+    syncUI();
+
+    try {
+      await executor(signal);
+    } finally {
+      activeTask = null;
+      abortController = null;
+      const found = findActiveStatementTable();
+      if (found) decorateRows(found);
+      syncUI();
+    }
+  }
+
+  function handleDownloadSelected() {
+    const found = findActiveStatementTable();
+    const { items } = readTableItems(found);
+    const queue = items.filter((it) => it.checkbox?.checked);
+    if (activeTask === null && queue.length === 0) return;
+
+    runTask('selected', async (signal) => {
+      const alloc = createFilenameAllocator();
+      let doneCount = 0;
+      let failCount = 0;
+      let consecutiveErrors = 0;
+      let stoppedEarlyReason = '';
+
+      for (let i = 0; i < queue.length; i++) {
+        if (signal.aborted) break;
+        const item = queue[i];
+        const filename = item.tr.dataset.cncbiDlFilename || alloc(item.prefix, item.dateStr);
+        item.tr.dataset.cncbiDlFailed = '0';
+        setRowStatus(item, 'loading', '下载中…');
+        ui.statusText.textContent = `${i + 1}/${queue.length} · ${item.dateStr}`;
+
+        try {
+          await downloadItemPdf(item, filename, signal);
+          doneCount++;
+          consecutiveErrors = 0;
+          if (item.checkbox) item.checkbox.checked = false;
+          setRowStatus(item, 'ok', '已保存', filename);
+        } catch (err) {
+          if (err.name === 'AbortError') {
+            setRowStatus(item, '', '');
+            break;
+          }
+          failCount++;
+          consecutiveErrors++;
+          item.tr.dataset.cncbiDlFailed = '1';
+          const reason = err?.message || '下载失败';
+          setRowStatus(item, 'err', `失败：${reason}`, reason);
+          if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+            stoppedEarlyReason = `连续失败 ${consecutiveErrors} 次（${reason}），已暂停`;
+            break;
+          }
+        }
+
+        if (i < queue.length - 1 && !signal.aborted) {
+          try {
+            await sleep(DOWNLOAD_DELAY_MS, signal);
+          } catch (err) {
+            if (err.name === 'AbortError') break;
+          }
+        }
+      }
+
+      if (stoppedEarlyReason) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount}）`;
+      } else if (signal.aborted) {
+        ui.statusText.className = 'cncbi-dl-status';
+        ui.statusText.textContent = `已停止（已保存 ${doneCount}/${queue.length}）`;
+      } else if (failCount > 0) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = `完成 ${doneCount}/${queue.length}，失败 ${failCount}`;
+      } else {
+        ui.statusText.className = 'cncbi-dl-status is-done';
+        ui.statusText.textContent = `全部完成 ${doneCount}/${queue.length}`;
+      }
+    });
+  }
+
+  function handleDownloadLatest() {
+    const found = findActiveStatementTable();
+    const { items } = readTableItems(found);
+    if (activeTask === null && items.length === 0) return;
+
+    runTask('latest', async (signal) => {
+      const latest = readTableItems(findActiveStatementTable()).items[0];
+      if (!latest) return;
+
+      const filename = latest.tr.dataset.cncbiDlFilename
+        || createFilenameAllocator()(latest.prefix, latest.dateStr);
+      latest.tr.dataset.cncbiDlFailed = '0';
+      setRowStatus(latest, 'loading', '下载中…');
+      ui.statusText.textContent = `下载最新 ${latest.dateStr}…`;
+
+      try {
+        await downloadItemPdf(latest, filename, signal);
+        setRowStatus(latest, 'ok', '已保存', filename);
+        ui.statusText.className = 'cncbi-dl-status is-done';
+        ui.statusText.textContent = `已保存最新 ${latest.dateStr}`;
+      } catch (err) {
+        if (err.name === 'AbortError') {
+          setRowStatus(latest, '', '');
+          ui.statusText.textContent = '已停止';
+        } else {
+          const reason = err?.message || '下载失败';
+          latest.tr.dataset.cncbiDlFailed = '1';
+          setRowStatus(latest, 'err', `失败：${reason}`, reason);
+          ui.statusText.className = 'cncbi-dl-status is-error';
+          ui.statusText.textContent = `下载最新失败：${reason}`;
+        }
+      }
+    });
+  }
+
+  function handleDownloadAllPeriods() {
+    runTask('allPeriods', async (signal) => {
+      const trigger = findPeriodDropdownTrigger();
+      if (!trigger) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = '未找到「选择时段」下拉框';
+        return;
+      }
+
+      const origPeriod = getCurrentPeriodText(trigger);
+      const alloc = createFilenameAllocator();
+      const seenKeys = new Set();
+      let doneCount = 0;
+      let failCount = 0;
+      let periodsChecked = 0;
+      let consecutiveErrors = 0;
+      let stoppedEarlyReason = '';
+
+      try {
+        ui.statusText.textContent = '读取时段选项…';
+        const labels = await readAllPeriodLabels(trigger, signal);
+        if (labels.length === 0) {
+          throw new Error('未读取到时段选项');
+        }
+
+        const ordered = [...labels];
+        if (origPeriod) {
+          const idx = ordered.indexOf(origPeriod);
+          if (idx > 0) {
+            ordered.splice(idx, 1);
+            ordered.unshift(origPeriod);
+          }
+        }
+
+        for (const label of ordered) {
+          if (signal.aborted || stoppedEarlyReason) break;
+          const liveTrigger = findPeriodDropdownTrigger();
+          if (liveTrigger && getCurrentPeriodText(liveTrigger) !== label) {
+            ui.statusText.textContent = `切换时段：${label}…`;
+            const ok = await selectPeriodByLabel(liveTrigger, label, signal);
+            if (!ok) continue;
+          }
+
+          periodsChecked++;
+          const found = findActiveStatementTable();
+          if (found) decorateRows(found);
+          const { items } = readTableItems(found);
+
+          for (let i = 0; i < items.length; i++) {
+            if (signal.aborted) break;
+            const item = items[i];
+            if (seenKeys.has(item.dedupeKey)) continue;
+            seenKeys.add(item.dedupeKey);
+
+            const filename = alloc(item.prefix, item.dateStr);
+            setRowStatus(item, 'loading', '下载中…');
+            ui.statusText.textContent = `${label} · ${item.dateStr}（已存 ${doneCount}）`;
+
+            try {
+              await downloadItemPdf(item, filename, signal);
+              doneCount++;
+              consecutiveErrors = 0;
+              if (item.checkbox) item.checkbox.checked = false;
+              setRowStatus(item, 'ok', '已保存', filename);
+            } catch (err) {
+              if (err.name === 'AbortError') {
+                setRowStatus(item, '', '');
+                break;
+              }
+              failCount++;
+              consecutiveErrors++;
+              const reason = err?.message || '下载失败';
+              setRowStatus(item, 'err', `失败：${reason}`, reason);
+              if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                stoppedEarlyReason = `连续失败 ${consecutiveErrors} 次（${reason}），已暂停`;
+                break;
+              }
+            }
+
+            if (!signal.aborted) {
+              try {
+                await sleep(DOWNLOAD_DELAY_MS, signal);
+              } catch (err) {
+                if (err.name === 'AbortError') break;
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          stoppedEarlyReason = err?.message || '跨时段下载失败';
+        }
+      } finally {
+        const liveTrigger = findPeriodDropdownTrigger();
+        if (origPeriod && liveTrigger && getCurrentPeriodText(liveTrigger) !== origPeriod) {
+          try {
+            await selectPeriodByLabel(liveTrigger, origPeriod);
+          } catch (_) {
+            // Best-effort restore.
+          }
+        }
+      }
+
+      if (stoppedEarlyReason) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = `${stoppedEarlyReason}（已保存 ${doneCount} 份）`;
+      } else if (signal.aborted) {
+        ui.statusText.className = 'cncbi-dl-status';
+        ui.statusText.textContent = `已停止（已保存 ${doneCount} 份）`;
+      } else if (failCount > 0) {
+        ui.statusText.className = 'cncbi-dl-status is-error';
+        ui.statusText.textContent = `已查 ${periodsChecked} 个时段：完成 ${doneCount} 份，失败 ${failCount}`;
+      } else {
+        ui.statusText.className = 'cncbi-dl-status is-done';
+        ui.statusText.textContent = `全部完成 ${doneCount} 份（${periodsChecked} 个时段）`;
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // SPA lifecycle bootstrap
+  // ---------------------------------------------------------------------------
+  installRuntimeHooks();
+
+  let mountTimer = null;
+  function scheduleMount() {
+    clearTimeout(mountTimer);
+    mountTimer = setTimeout(mountIfNeeded, 150);
+  }
+
+  const origPushState = history.pushState;
+  history.pushState = function () {
+    const res = origPushState.apply(this, arguments);
+    scheduleMount();
+    return res;
+  };
+  const origReplaceState = history.replaceState;
+  history.replaceState = function () {
+    const res = origReplaceState.apply(this, arguments);
+    scheduleMount();
+    return res;
+  };
+
+  const observer = new MutationObserver(scheduleMount);
+  observer.observe(document.body || document.documentElement, {
+    childList: true,
+    subtree: true,
+  });
+  window.addEventListener('popstate', scheduleMount);
+  scheduleMount();
+})();
