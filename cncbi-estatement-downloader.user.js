@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         信银香港电子结单批量下载
 // @namespace    chase.cncbi-estatement-downloader
-// @version      0.3.3
+// @version      0.3.4
 // @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页一键下载全部账户最新、以往结单页按年份全量下载、登录后自动直达结单页，并在登录页解除右键/粘贴限制及修正 Bitwarden 自动填充属性。
 // @license      MIT
 // @match        https://ibanking.cncbinternational.com/ibanking/*
@@ -848,59 +848,53 @@
     return cleanText(trigger.el?.textContent || '');
   }
 
-  function getVisiblePeriodOptions(triggerEl = null) {
-    const selectors = [
-      '[role="option"]',
-      '[role="listbox"] li',
-      '[class*="im-select" i] li',
-      '[class*="im-option" i]',
-      '[class*="select-dropdown" i] li',
-      '[class*="dropdown" i] li',
-      '[class*="option" i]',
-    ].join(', ');
+  function getImDropdownItems(field) {
+    if (!field) return [];
+    const items = [...field.querySelectorAll('.im-dropdown-field-data-list li.im-list-item')];
+    return items.map((li) => {
+      const labelEl = li.querySelector('label.im-list-item-wrap');
+      const headline = li.querySelector('.im-list-item-headline');
+      const radioEl = li.querySelector('input[type="radio"]');
+      const text = cleanText(headline?.textContent || labelEl?.getAttribute('aria-label') || li.textContent);
+      return {
+        li,
+        clickTarget: labelEl || radioEl || li,
+        radioEl,
+        text,
+      };
+    }).filter((item) => Boolean(item.text));
+  }
 
-    const seen = new Set();
-    const results = [];
-    const addCandidate = (el) => {
-      if (el.offsetParent === null) return;
-      if (triggerEl && (el === triggerEl || triggerEl.contains(el))) return;
-      if (el.closest('aside, nav, header, footer, table')) return;
-      if (el.children.length > 3) return;
-      const text = cleanText(el.textContent);
-      if (!text || text.length > 40 || !PERIOD_TEXT_RE.test(text)) return;
-      if (seen.has(text)) return;
-      seen.add(text);
-      results.push({ el, text });
-    };
+  function isImDropdownOpen(field) {
+    const inputBtn = field?.querySelector('.container .input[role="button"], .container .input');
+    if (inputBtn?.getAttribute('aria-expanded') === 'true') return true;
+    const dataList = field?.querySelector('.im-dropdown-field-data-list');
+    return Boolean(dataList && dataList.offsetParent !== null);
+  }
 
-    for (const el of document.querySelectorAll(selectors)) {
-      addCandidate(el);
-    }
-    if (results.length === 0) {
-      for (const el of document.querySelectorAll('div, li, span, button')) {
-        if (el.children.length <= 1) addCandidate(el);
-      }
-    }
-    return results;
+  async function ensureImDropdownOpen(trigger, signal) {
+    if (isImDropdownOpen(trigger.field)) return true;
+    trigger.el.click();
+    const opened = await waitForCondition(() => isImDropdownOpen(trigger.field), 1800, signal);
+    return Boolean(opened);
   }
 
   async function readAllPeriodLabels(trigger, signal) {
     if (!trigger) return [];
+    if (trigger.kind === 'im-dropdown') {
+      let items = getImDropdownItems(trigger.field);
+      if (items.length === 0) {
+        await ensureImDropdownOpen(trigger, signal);
+        items = getImDropdownItems(trigger.field);
+      }
+      return items.map((it) => it.text);
+    }
     if (trigger.kind === 'select') {
       return [...trigger.el.options]
         .filter((o) => !o.disabled && cleanText(o.text))
         .map((o) => cleanText(o.text));
     }
-
-    let opts = getVisiblePeriodOptions(trigger.el);
-    if (opts.length === 0) {
-      trigger.el.click();
-      opts = await waitForCondition(() => {
-        const found = getVisiblePeriodOptions(trigger.el);
-        return found.length > 0 ? found : null;
-      }, 2200, signal);
-    }
-    return (opts || []).map((o) => o.text);
+    return [];
   }
 
   async function selectPeriodByLabel(trigger, label, signal) {
@@ -908,27 +902,41 @@
     if (getCurrentPeriodText(trigger) === label) return true;
 
     const prevSeq = runtime.listSeq;
-    if (trigger.kind === 'select') {
+    const prevFirstDate = readTableItems(findActiveStatementTable()).items[0]?.dateStr || '';
+    const targetYear = extractPeriodYear(label);
+
+    if (trigger.kind === 'im-dropdown') {
+      await ensureImDropdownOpen(trigger, signal);
+      const items = getImDropdownItems(trigger.field);
+      const target = items.find((it) => it.text === label);
+      if (!target) return false;
+      target.clickTarget.click();
+      const switched = await waitForCondition(() => getCurrentPeriodText(trigger) === label, 600, signal);
+      if (!switched && target.radioEl && target.radioEl !== target.clickTarget) {
+        target.radioEl.click();
+        await waitForCondition(() => getCurrentPeriodText(trigger) === label, 1500, signal);
+      }
+    } else if (trigger.kind === 'select') {
       const opt = [...trigger.el.options].find((o) => cleanText(o.text) === label);
       if (!opt) return false;
       trigger.el.value = opt.value;
       trigger.el.dispatchEvent(new Event('change', { bubbles: true }));
     } else {
-      let opts = getVisiblePeriodOptions(trigger.el);
-      if (opts.length === 0) {
-        trigger.el.click();
-        opts = await waitForCondition(() => {
-          const found = getVisiblePeriodOptions(trigger.el);
-          return found.length > 0 ? found : null;
-        }, 2200, signal);
-      }
-      const target = (opts || []).find((o) => o.text === label);
-      if (!target) return false;
-      target.el.click();
+      return false;
     }
 
     await waitForListXhr(prevSeq, LIST_LOAD_TIMEOUT_MS, signal);
-    await sleep(400, signal);
+    await sleep(350, signal);
+
+    if (targetYear) {
+      await waitForCondition(() => {
+        const curItems = readTableItems(findActiveStatementTable()).items;
+        if (curItems.length === 0) return true;
+        if (listMatchesYear(curItems, targetYear)) return true;
+        return curItems[0]?.dateStr !== prevFirstDate && listMatchesYear(curItems, targetYear);
+      }, 2500, signal);
+    }
+
     return true;
   }
 
