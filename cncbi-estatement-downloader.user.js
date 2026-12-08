@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         信银香港电子结单批量下载
 // @namespace    chase.cncbi-estatement-downloader
-// @version      0.5.0
-// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页下载全部账户最新、全部卡未上传一键补齐、以往结单页按年份全量下载、登录后直达结单页、关联个人账单站自动标重，以及登录页 Bitwarden 自动填充兼容。
+// @version      0.6.0
+// @description  在中信银行（国际）网上银行「电子结单/通知书」页面批量串行下载 PDF 结单，支持首页下载全部账户最新、全部卡未上传一键补齐、以往结单页按年份全量下载、登录后直达结单页、关联个人账单站自动标重与下载后自动推送入库，以及登录页 Bitwarden 自动填充兼容。
 // @license      MIT
 // @match        https://ibanking.cncbinternational.com/ibanking/*
 // @run-at       document-start
@@ -34,6 +34,7 @@
   const SESSION_AUTO_JUMPED = 'cncbi_dl_auto_jumped';
   const SESSION_LAST_ACCOUNT = 'cncbi_dl_last_account';
   const GM_CARDS_SITE_URL = 'cardsSiteUrl';
+  const GM_CARDS_AUTO_PUSH = 'cardsAutoPush';
 
   function cleanText(text) {
     return String(text || '')
@@ -311,6 +312,92 @@
     } catch (_) {}
   }
 
+  function isAutoPushEnabled() {
+    return gmGet(GM_CARDS_AUTO_PUSH, true) !== false;
+  }
+
+  function setAutoPushEnabled(enabled) {
+    gmSet(GM_CARDS_AUTO_PUSH, Boolean(enabled));
+  }
+
+  async function toBase64(data) {
+    const buf = data instanceof ArrayBuffer
+      ? data
+      : (typeof data?.arrayBuffer === 'function' ? await data.arrayBuffer() : data);
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    const chunk = 0x8000;
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function pushPdfToCardsSite(data, filename) {
+    return new Promise((resolve) => {
+      const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+      if (!siteUrl || !isAutoPushEnabled() || typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ skipped: true });
+        return;
+      }
+      Promise.resolve(toBase64(data)).then((pdfBase64) => {
+        GM_xmlhttpRequest({
+          method: 'POST',
+          url: `${siteUrl}/api/statement/import`,
+          headers: { 'Content-Type': 'application/json' },
+          data: JSON.stringify({ filename, pdfBase64, source: 'userscript' }),
+          anonymous: false,
+          timeout: 30000,
+          onload(res) {
+            if (res.status === 401 || res.status === 403) {
+              resolve({ ok: false, authRequired: true, message: '账单站未登录' });
+              return;
+            }
+            let parsed = null;
+            try { parsed = JSON.parse(res.responseText); } catch (_) {}
+            if (res.status < 200 || res.status >= 300 || !parsed?.ok) {
+              resolve({ ok: false, message: parsed?.error || `HTTP ${res.status}` });
+              return;
+            }
+            resolve({
+              ok: true,
+              imported: Number(parsed.imported || 0),
+              updated: Number(parsed.updated || 0),
+              alreadyExists: !parsed.unsupported && Number(parsed.imported || 0) === 0 && Number(parsed.updated || 0) === 0 && Number(parsed.skipped || 0) > 0,
+              unsupported: Boolean(parsed.unsupported),
+              resolvedPending: Number(parsed.resolvedPending || 0),
+            });
+          },
+          onerror() { resolve({ ok: false, message: '连接失败' }); },
+          ontimeout() { resolve({ ok: false, message: '超时' }); },
+        });
+      }).catch((e) => resolve({ ok: false, message: e?.message || '编码失败' }));
+    });
+  }
+
+  function formatPushRowStatus(pushRes, filename) {
+    if (!pushRes || pushRes.skipped) return { state: 'ok', text: '已保存', title: filename };
+    if (pushRes.ok) {
+      if (pushRes.imported > 0) return { state: 'ok', text: '已推送入库', title: `${filename}（已自动入库账单站）` };
+      if (pushRes.updated > 0) return { state: 'ok', text: '已推送更新', title: `${filename}（已更新账单站记录）` };
+      if (pushRes.alreadyExists) return { state: 'uploaded', text: '已保存·站内已有', title: `${filename}（账单站中已存在）` };
+      if (pushRes.unsupported) return { state: 'ok', text: '已保存(非信用卡)', title: `${filename}（非信用卡结单，仅本地保存）` };
+      return { state: 'ok', text: '已保存', title: filename };
+    }
+    if (pushRes.authRequired) return { state: 'ok', text: '已保存(未登录)', title: `${filename}（账单站未登录，点按钮登录后重试）` };
+    return { state: 'ok', text: '已保存(推送失败)', title: `${filename}（推送失败：${pushRes.message || '未知错误'}）` };
+  }
+
+  function appendPushSummary(baseText, stats) {
+    if (!stats) return baseText;
+    const parts = [];
+    if (stats.imported > 0) parts.push(`推送入库 ${stats.imported}`);
+    if (stats.updated > 0) parts.push(`更新 ${stats.updated}`);
+    if (stats.authRequired) parts.push('账单站未登录未推送');
+    else if (stats.failed > 0) parts.push(`推送失败 ${stats.failed}`);
+    return parts.length > 0 ? `${baseText} · ${parts.join('，')}` : baseText;
+  }
+
   function fetchCardsUploadedIndex(siteUrl) {
     return new Promise((resolve) => {
       if (!siteUrl || typeof GM_xmlhttpRequest !== 'function') {
@@ -563,6 +650,8 @@
     }
 
     triggerBlobDownload(buffer, filename);
+    const pushRes = await recordPushResult(await pushPdfToCardsSite(buffer, filename));
+    return { pushRes };
   }
 
   function injectStyles() {
@@ -1280,10 +1369,34 @@
   let uploadedIndex = null;
   let cardsSyncState = 'idle'; // 'idle' | 'syncing' | 'ok' | 'auth' | 'error'
   let cardsInitialSyncDone = false;
+  let currentPushStats = null;
+
+  async function recordPushResult(pushRes) {
+    if (!pushRes || pushRes.skipped) return pushRes;
+    if (currentPushStats) {
+      if (pushRes.ok) {
+        currentPushStats.imported += pushRes.imported || 0;
+        currentPushStats.updated += pushRes.updated || 0;
+      } else if (pushRes.authRequired) {
+        currentPushStats.authRequired = true;
+      } else {
+        currentPushStats.failed += 1;
+      }
+    }
+    if (pushRes.authRequired) {
+      cardsSyncState = 'auth';
+      updateCardsButton();
+    }
+    return pushRes;
+  }
 
   function updateCardsButton() {
     if (!ui?.btnCards) return;
     const siteUrl = normalizeCardsSiteUrl(gmGet(GM_CARDS_SITE_URL, ''));
+    if (ui.autoPushLabel) {
+      ui.autoPushLabel.style.display = siteUrl ? '' : 'none';
+      if (ui.autoPushCb) ui.autoPushCb.checked = isAutoPushEnabled();
+    }
     ui.btnCards.classList.remove('is-warn');
     if (!siteUrl) {
       ui.btnCards.textContent = '关联账单站';
@@ -1465,6 +1578,15 @@
     btnCards.type = 'button';
     btnCards.className = 'cncbi-dl-link';
 
+    const autoPushLabel = document.createElement('label');
+    autoPushLabel.className = 'cncbi-dl-opt';
+    autoPushLabel.title = '下载 PDF 的同时自动推送解析入库到关联的个人账单站（复用浏览器登录态）';
+    const autoPushCb = document.createElement('input');
+    autoPushCb.type = 'checkbox';
+    autoPushCb.checked = isAutoPushEnabled();
+    autoPushCb.addEventListener('change', () => setAutoPushEnabled(autoPushCb.checked));
+    autoPushLabel.append(autoPushCb, document.createTextNode('自动推送'));
+
     const autoJumpLabel = document.createElement('label');
     autoJumpLabel.className = 'cncbi-dl-opt';
     autoJumpLabel.title = '每次登录信银网银后自动跳转到电子结单页（单次会话仅自动跳一次）';
@@ -1488,6 +1610,7 @@
       btnRetry,
       sep2,
       btnCards,
+      autoPushLabel,
       autoJumpLabel,
       statusText
     );
@@ -1509,6 +1632,8 @@
       btnNone,
       btnRetry,
       btnCards,
+      autoPushLabel,
+      autoPushCb,
       autoJumpCb,
       statusText,
       actionButtons,
@@ -1665,6 +1790,7 @@
     ui.btnNone.disabled = running || items.length === 0;
     ui.btnRetry.disabled = running;
     if (ui.btnCards) ui.btnCards.disabled = running;
+    if (ui.autoPushCb) ui.autoPushCb.disabled = running;
     ui.btnRetry.style.display = failedCount > 0 ? '' : 'none';
 
     for (const it of items) {
@@ -1717,17 +1843,26 @@
     activeTask = taskKey;
     abortController = new AbortController();
     const { signal } = abortController;
+    currentPushStats = { imported: 0, updated: 0, failed: 0, authRequired: false };
     ui.statusText.className = 'cncbi-dl-status';
     syncUI();
 
     try {
       await executor(signal);
     } finally {
+      const pushStats = currentPushStats;
+      currentPushStats = null;
+      if (ui?.statusText?.textContent && pushStats) {
+        ui.statusText.textContent = appendPushSummary(ui.statusText.textContent, pushStats);
+      }
       activeTask = null;
       abortController = null;
       const found = findActiveStatementTable();
       if (found) decorateRows(found);
       syncUI();
+      if (pushStats && (pushStats.imported > 0 || pushStats.updated > 0)) {
+        void syncCardsSite();
+      }
     }
   }
 
@@ -1753,11 +1888,12 @@
         ui.statusText.textContent = `${i + 1}/${queue.length} · ${item.dateStr}`;
 
         try {
-          await downloadItemPdf(item, filename, signal);
+          const dlRes = await downloadItemPdf(item, filename, signal);
           doneCount++;
           consecutiveErrors = 0;
           if (item.checkbox) item.checkbox.checked = false;
-          setRowStatus(item, 'ok', '已保存', filename);
+          const stInfo = formatPushRowStatus(dlRes?.pushRes, filename);
+          setRowStatus(item, stInfo.state, stInfo.text, stInfo.title);
         } catch (err) {
           if (err.name === 'AbortError') {
             setRowStatus(item, '', '');
@@ -1815,8 +1951,9 @@
       ui.statusText.textContent = `下载最新 ${latest.dateStr}…`;
 
       try {
-        await downloadItemPdf(latest, filename, signal);
-        setRowStatus(latest, 'ok', '已保存', filename);
+        const dlRes = await downloadItemPdf(latest, filename, signal);
+        const stInfo = formatPushRowStatus(dlRes?.pushRes, filename);
+        setRowStatus(latest, stInfo.state, stInfo.text, stInfo.title);
         ui.statusText.className = 'cncbi-dl-status is-done';
         ui.statusText.textContent = `已保存最新 ${latest.dateStr}`;
       } catch (err) {
@@ -1924,11 +2061,12 @@
             ui.statusText.textContent = `${label} · ${i + 1}/${items.length} · ${item.dateStr}`;
 
             try {
-              await downloadItemPdf(item, filename, signal);
+              const dlRes = await downloadItemPdf(item, filename, signal);
               doneCount++;
               consecutiveErrors = 0;
               if (item.checkbox) item.checkbox.checked = false;
-              setRowStatus(item, 'ok', '已保存', filename);
+              const stInfo = formatPushRowStatus(dlRes?.pushRes, filename);
+              setRowStatus(item, stInfo.state, stInfo.text, stInfo.title);
             } catch (err) {
               if (err.name === 'AbortError') {
                 setRowStatus(item, '', '');
@@ -2152,11 +2290,12 @@
               ui.statusText.textContent = `卡 ${ci + 1}/${targetPrefixes.length} (${shortCard}) · ${label || ''} · ${item.dateStr}`;
 
               try {
-                await downloadItemPdf(item, filename, signal);
+                const dlRes = await downloadItemPdf(item, filename, signal);
                 doneCount++;
                 consecutiveErrors = 0;
                 if (item.checkbox) item.checkbox.checked = false;
-                setRowStatus(item, 'ok', '已保存', filename);
+                const stInfo = formatPushRowStatus(dlRes?.pushRes, filename);
+                setRowStatus(item, stInfo.state, stInfo.text, stInfo.title);
               } catch (err) {
                 if (err.name === 'AbortError') {
                   setRowStatus(item, '', '');
